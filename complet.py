@@ -11,6 +11,7 @@ Simulation des déplacements des cellules Dictyostelium :
 import math
 import os
 import numpy as np
+from scipy.spatial import cKDTree
 import torch
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
@@ -85,13 +86,18 @@ FLUCTUATION_FACTOR = 0
 # Paramètres "biochimiques" (cAMP / PDE)
 # ------------------
 GRID_RESOLUTION = 2.0        # taille d'une case en microns (2 µm → grille 500×500 pour 1000 µm)
-D_CAMP = 400.0  #300             # Diffusion du cAMP (µm²/min) — lit. 240-600 µm²/min ; L=√(D/J)=27 µm > espacement cellulaire
+D_CAMP = 5000.0                  # Diffusion du cAMP (µm²/min). Litt. réelle ~1e4-3e4 (D≈26000).
+                                 # Monté de 400 → 5000 (×12.5) : vitesse d'onde ~25→~85 µm/min,
+                                 # portée √(D/J) ~45→~130 µm (couple enfin les amas voisins).
+                                 # Peut monter davantage une fois le domaine agrandi (λ ∝ √D).
 D_PDE = 50.0                 # Diffusion de la PDE (µm²/min)
 rho = 0.0                    # Pas de production basale : toute sécrétion passe par le relais (b > 0)
 alpha0 = 5.5e-5              # (inutilisé si rho=0 — conservé pour référence)
 J = 0.20                     # perte globale minimale, comme dans le test 1D fonctionnel
 PDE_inhibition_threshold = 5.0e-5  # 8e-5 seuil PDE repris du test 1D fonctionnel
-k_PDE = 8e4 #3e4                 # dégradation cAMP par PDE reprise du test 1D fonctionnel
+k_PDE = 2e4                      # dégradation cAMP par PDE. Baissé 8e4→2e4 (point 2) :
+                                 # évite que la PDE des amas denses n'écrase la portée
+                                 # gagnée par D_CAMP plus élevé. L_eff=√(D/(J+k_PDE·PDE))≈130 µm.
 
 # ------------------
 # Martiel–Goldbeter (paramètres cellulaires)
@@ -172,12 +178,20 @@ print(f"Nombre de cellules = {N_CELLS}")
 # ------------------
 # Condition CFL et pas de temps
 # ------------------
-DELTA_T = 0.5 * (GRID_RESOLUTION**2) / max(D_CAMP, D_PDE)  # max = contrainte la plus stricte
-if DELTA_T < delta_t_diff:
-    print("WARNING : DELTA_T calculé par CFL est inférieur à delta_t_diff.")
-DELTA_T = min(DELTA_T, delta_t_diff)
+# Pas de temps EXTERNE de la boucle : fixe, piloté par la biochimie et le coût
+# par cellule (PAS par la diffusion). La diffusion est sous-cyclée (voir ci-dessous).
+DELTA_T = delta_t_diff
 dt_base = DELTA_T
 n_steps = int(TIME_SIMU / dt_base)
+
+# Sous-cyclage de la diffusion pour respecter la CFL 2D explicite :
+# stabilité du stencil 5 points => D_eff * dt <= 0.25 ; on prend 0.2 (marge 20 %).
+# ATTENTION : l'ancienne formule utilisait 0.5 (limite 1D), 2× trop permissive en 2D
+# → divergence dès D_CAMP > ~2000. Corrigé ici. D_CAMP élevé ⇒ plusieurs pas internes.
+dt_diff_max = 0.2 * (GRID_RESOLUTION ** 2) / max(D_CAMP, D_PDE)
+N_DIFF_SUBSTEPS = max(1, int(math.ceil(DELTA_T / dt_diff_max)))
+dt_diff_sub = DELTA_T / N_DIFF_SUBSTEPS
+print(f"Diffusion sous-cyclée : {N_DIFF_SUBSTEPS} pas internes/pas externe, dt_sub={dt_diff_sub:.2e} min")
 
 # Conversion explicite en int pour éviter toute ambiguïté
 ratio_prod      = int(round(delta_t_prod / dt_base))
@@ -243,6 +257,48 @@ def force_field_inbox(coordinates_diff, Req, R0, Frep, Fadh, coeff_rep):
     directions = torch.nn.functional.normalize(coordinates_diff, dim=2)
     force_field = torch.sum(force.unsqueeze(2) * directions, dim=1)
     return force_field
+
+
+def compute_forces_celllist(pos_np, L, Req, R0, Frep, Fadh, coeff_rep):
+    """
+    Champ de force (N,2) via cell-list périodique (cKDTree), coût O(N) en densité
+    bornée au lieu du O(N²) de la matrice pleine. Résultat identique à
+    force_field_inbox : mêmes lois adhésion/répulsion, même convention de signe,
+    image minimale sur tore de côté L.
+
+    Les forces n'agissent que dans R0 (=R_0), donc on ne considère que les paires
+    à distance < R0 renvoyées par l'arbre.
+    """
+    N = pos_np.shape[0]
+    forces = np.zeros((N, 2), dtype=np.float64)
+    pos_wrapped = np.mod(pos_np, L)                      # cKDTree périodique exige [0, L)
+    tree = cKDTree(pos_wrapped, boxsize=L)
+    pairs = tree.query_pairs(r=R0, output_type='ndarray')  # (P,2), i<j, distinctes
+    if len(pairs) == 0:
+        return forces
+
+    i = pairs[:, 0]
+    j = pairs[:, 1]
+    # Vecteur j -> i en image minimale (== coordinates_diff[i,j] de la version pleine)
+    dij = pos_np[i] - pos_np[j]
+    dij = np.mod(dij + L / 2.0, L) - L / 2.0
+    R = np.sqrt((dij ** 2).sum(axis=1))
+    R = np.clip(R, 1e-6, None)
+
+    fmag = np.zeros_like(R)
+    adh = (R < R0) & (R > Req)
+    rep = (R <= Req)
+    # adhesion_force(R) = -(Fadh/(R0-Req))·(R-Req)  (négatif dans la plage adhésive)
+    fmag[adh] = -((Fadh / (R0 - Req)) * R[adh] - Fadh * Req / (R0 - Req))
+    fmag[rep] = -Frep * coeff_rep * (1.0 / Req - 1.0 / R[rep])
+
+    unit_ji = dij / R[:, None]              # dirige de j vers i
+    f_on_i = fmag[:, None] * unit_ji        # force sur i (== force[i,j]·directions[i,j])
+    # 3e loi de Newton : la force sur j est l'opposée. Reproduit exactement la
+    # double somme de la matrice pleine (qui comptait [i,j] et [j,i]).
+    np.add.at(forces, i, f_on_i)
+    np.add.at(forces, j, -f_on_i)
+    return forces
 
 
 def autovel(dX, current_dir, tau, noise, dt):
@@ -1057,14 +1113,14 @@ def main():
             b_arr_prod = np.array([c.b for c in cells], dtype=np.float64)[valid]
             b_max      = q_s / k_t
 
-            inhibition = np.where(
-                PDE_local_arr > 0,
-                1.0 / (1.0 + (PDE_local_arr / PDE_inhibition_threshold) ** 2),
-                1.0
-            )
-            # En 2D, la production est déposée sur une surface de grille.
-            # On conserve donc l'échelle surfacique utilisée avant la dérive des paramètres.
-            cAMP_brut_arr = (rho * alpha0 + K_relay * (b_arr_prod / b_max) * inhibition) * delta_t_prod / (GRID_RESOLUTION ** 2)
+            # Point 2 : la sécrétion N'EST PLUS multipliée par l'inhibition PDE.
+            # La PDE est extracellulaire : son action est déjà portée par le terme de
+            # dégradation k_PDE·PDE·cAMP (étape b). Multiplier AUSSI la sécrétion par
+            # l'inhibition pénalisait doublement les régions denses (là où la PDE
+            # s'accumule) — biologiquement à l'envers : c'est l'amat dense qui doit
+            # devenir la source dominante, pas s'auto-éteindre.
+            # En 2D, la production est déposée sur une surface de grille (échelle surfacique).
+            cAMP_brut_arr = (rho * alpha0 + K_relay * (b_arr_prod / b_max)) * delta_t_prod / (GRID_RESOLUTION ** 2)
 
             # Production de PDE vectorisée — même raisonnement : taux × delta_t_prod
             # Bug corrigé : sans ce facteur dt, la PDE s'accumule ~200× trop vite
@@ -1096,8 +1152,12 @@ def main():
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # (b) Diffusion + dégradation
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        camp_grid = diffuse_np(camp_grid, D_camp_eff, DELTA_T)
-        pde_grid  = diffuse_np(pde_grid,  D_pde_eff,  DELTA_T)
+        # Sous-cyclage : N_DIFF_SUBSTEPS petits pas internes (CFL 2D) par pas externe.
+        # Le travail par cellule (étapes a, c, d) reste cadencé à DELTA_T ; seule la
+        # diffusion de grille (bon marché) se répète, ce qui rend D_CAMP élevé abordable.
+        for _ in range(N_DIFF_SUBSTEPS):
+            camp_grid = diffuse_np(camp_grid, D_camp_eff, dt_diff_sub)
+            pde_grid  = diffuse_np(pde_grid,  D_pde_eff,  dt_diff_sub)
 
         cAMP_degradation_rate_grid = J * camp_grid + k_PDE * pde_grid * camp_grid
         PDE_decay_rate_grid = PDE_decay * pde_grid
@@ -1238,15 +1298,14 @@ def main():
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         if iteration % ratio_mouvement == 0:
 
-            coords_diff = positions[:, None, :] - positions[None, :, :]
-            coords_diff = (
-                torch.remainder(coords_diff - (SPACE_SIZE / 2), SPACE_SIZE) - (SPACE_SIZE / 2)
+            # Point 4 : forces via cell-list O(N) (cKDTree périodique) au lieu de la
+            # matrice pleine N×N (512 Mo à N=8000). Résultat identique, débloque les
+            # grands domaines nécessaires aux longueurs d'onde réalistes.
+            force_np = compute_forces_celllist(
+                positions.cpu().numpy(), SPACE_SIZE,
+                Req=R_EQ, R0=R_0, Frep=F_REP, Fadh=F_ADH, coeff_rep=COEFF_REP
             )
-
-            force_field = force_field_inbox(
-                coords_diff, Req=R_EQ, R0=R_0,
-                Frep=F_REP, Fadh=F_ADH, coeff_rep=COEFF_REP
-            )
+            force_field = torch.tensor(force_np, device=device, dtype=torch.float)
 
             fluctuations = (torch.rand_like(v0) - 0.5) * FLUCTUATION_FACTOR
             # displacement = MU * force_field * DELTA_T + (v0 + fluctuations) * directions * DELTA_T
