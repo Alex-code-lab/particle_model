@@ -1,1338 +1,539 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Vagues de cAMP avant agrégation, modèle particulaire de Martiel–Goldbeter.
 
-"""Vagues de cAMP chez Dictyostelium en début de famine, en 2D.
-
-Les cellules pionnières émettent des impulsions autonomes. Les cellules
-relais répondent au cAMP diffusé et se déplacent sur le domaine périodique.
-Les temps sont en minutes, les distances en µm et le cAMP en mol/L.
+Modèle dérivé de Vidal-Henriquez et Gholami (2019). L'option --etape2
+active les tentatives spontanées sur un tapis confluent immobile.
+L'option --etape3 ajoute marche, contacts et chimiotaxie.
+Temps en minutes, distances en µm. Les concentrations internes au solveur
+sont divisées par K_R. Les sorties de concentration sont en mol/L.
 """
 
-import math
-import os
-import pickle
+import argparse
+import csv
+import json
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from itertools import chain
+from math import isqrt
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
+from scipy.fft import irfft2, rfft2
+from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
-import torch
-import matplotlib.pyplot as plt
-import matplotlib.patches as patches
-import pandas as pd
 
+from analyse import propagation
+from analyse.ondes import measure, plot, plot_front, rings
+from biochimie import CANDIDATE, K_R, R0, Kinetics, cell_step, medium_step_coefficients, steps
+from motilite import DIAMETER, Migration, compensate, motion_parameters
 
-# ============================================
-# Configuration de l'appareil (GPU si dispo)
-# ============================================
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# ============================================
-# 1) Paramètres GLOBAUX
-# ============================================
 SIMULATIONS_DIR = Path(__file__).resolve().parent.parent / "simulations"
-
-# ------------------
-# Etat initial
-# ------------------
-use_saved_state = False
-save_new_initial_state = False
-save_snapshot_flag = False
-use_saved_snap_shot = False
-
-# ------------------
-# Espace / Temps
-# ------------------
-SPACE_SIZE = 1000.0   # taille du domaine de la simulation (microns)
-TIME_SIMU = 600.0     # durée de la simulation (minutes)
-PLOT_INTERVAL = 1000   # fréquence de traçage/sauvegarde en png
-FIELD_DUMP_INTERVAL = 500   # dump des champs .npy toutes les 500 pas = 0.5 min (DELTA_T=0.001)
-LOG_EVERY_MVT = 20          # logger 1 pas de mouvement sur 20 dans simulation_data.csv
-                            # (1 = tout, 20 = ~0.4 min de resolution, divise le CSV par 20)
+CELL_SIZE = DIAMETER  # côté d'un site cellulaire, indépendant du maillage de diffusion
 
 
-delta_t_diff = 0.001
-delta_t_prod = 0.005
-delta_t_mvt  = 0.02
+@dataclass(frozen=True)
+class Params(Kinetics):
+    """Valeurs du scénario historique. Pour les étapes 2 et 3, voir TAPIS et TAPIS_MOBILE ci-dessous.
 
-# ------------------
-# Paramètres "physiques" (forces)
-# ------------------
-MU = 0.005              # coefficient de mobilité — 0 pour valider d'abord la diffusion sans mouvement
-F_REP = 1500 # 51.2          # force répulsive maximale
-F_ADH = 25 #8.96          # force adhésive maximale
-R_EQ = 8.0             # distance d'équilibre (µm) — diamètre réel Dictyostelium ~10 µm → R_EQ ≈ diamètre
-R_0 = 12.0            # distance maximale d'interaction (µm) — 1.5 × R_EQ
-COEFF_REP = 0.5       # coefficient pour la répulsion
-FLUCTUATION_FACTOR = 0
-
-# ------------------
-# Paramètres "biochimiques" (cAMP / PDE)
-# ------------------
-GRID_RESOLUTION = 2.0        # taille d'une case en microns (2 µm → grille 500×500 pour 1000 µm)
-D_CAMP = 5000.0              # Diffusion du cAMP (µm²/min)
-D_PDE = 50.0                 # Diffusion de la PDE (µm²/min)
-rho = 0.0                    # Pas de production basale : toute sécrétion passe par le relais (b > 0)
-alpha0 = 5.5e-5              # (inutilisé si rho=0 — conservé pour référence)
-J = 0.20                     # perte globale minimale, comme dans le test 1D fonctionnel
-PDE_inhibition_threshold = 5.0e-5  # référence pour le réarmement des cellules
-k_PDE = 2e4                  # dégradation du cAMP par la PDE
-
-# ------------------
-# Martiel–Goldbeter (paramètres cellulaires)
-# ------------------
-F1_base = 0.6    # taux de désensibilisation (min⁻¹) — réfractaire modéré pour permettre le relais
-F2_base = 0.20 #0.15  # taux de réactivation (min⁻¹) — récupération suffisante entre deux vagues
-N_HILL = 4       # exposant de Hill : réponse excitable coopérative
-K_h = 3e-8       # constante demi-saturation (M) = 30 nM
-
-q_s = 2.0e-5     # production intracellulaire (cAMP/min) — renforce la réponse relais
-k_t = 0.9       # dégradation intracellulaire (min^-1)
-
-# ------------------
-# Paramètres pour la production extracellulaire de cAMP
-# ------------------
-K_relay = 8e-5        # gain de sécrétion du cAMP extracellulaire
-CAMP_EMISSION_B_FRAC_THRESHOLD = 0.05  # affichage : cellule considérée émettrice si b/bmax >= 5 %
-
-# ------------------
-# Paramètres pour la production de PDE
-# ------------------
-hill_n_PDE = 2
-PDE_rate = 3.84e-3
-PDE_threshold = 3e-8
-PDE_decay = 0.12
-
-# Cellules pionnières / pacemaker de famine
-# ------------------
-PIONEER_FRACTION = 0.002       # fraction des cellules placées
-PIONEER_A_INITIAL = 0.74       # borne supérieure du tirage initial de A
-PIONEER_A_MIN = 0.02
-PIONEER_A_MAX = 1.0
-PIONEER_A_TRIGGER = 0.75       # seuil de déclenchement autonome
-PIONEER_A_RESET = 0.04         # remise à zéro après un pulse
-PIONEER_A_RECOVERY = 0.050     # récupération un peu accélérée pour retrouver plusieurs pulses dans un test court
-PIONEER_PULSE_DURATION = 2.8   # durée d'un pulse autonome (min)
-PIONEER_PULSE_STRENGTH = 1.0   # activation AC pendant le pulse
-F0_PIONEER_BASE = 0.0          # pas de source tonique : une pionnière pulse puis se tait
-F0_RELAY_BASE = 0.0            # cellules relais silencieuses sans stimulation
-
-# Cellules relais activées : une exposition au cAMP les fait entrer durablement
-# dans un cycle pulse -> inhibition/récupération -> pulse.
-RELAY_CAMP_TRIGGER = K_h
-RELAY_REARM_CAMP = 0.2 * K_h
-RELAY_REARM_PDE = 0.5 * PDE_inhibition_threshold
-RELAY_A_MIN = 0.0
-RELAY_A_MAX = 1.0
-RELAY_A_TRIGGER = 0.95
-RELAY_A_RESET = 0.0
-RELAY_A_RECOVERY = 0.35
-RELAY_RT_RETRIGGER = 0.8 # 0.65
-RELAY_PULSE_DURATION = 0.7 #1.5
-RELAY_PULSE_STRENGTH = 1.0
-
-# ------------------
-# Paramètres Chimiotaxie
-# ------------------
-CHI_CHEMO = 20 # 10
-ALPHA_CHEMO = 5e4 #2e4
-LAMBDA_CHEMO = 10
-BETA_CHEMO_DERIV = 0.3     # pondère l'effet de la dérivée du cAMP sur la direction
-MIN_CAMP_SENSITIVITY = 1e-9 # 1e-8
-
-# ------------------
-# Paramètres population
-# ------------------
-N_CELLS = 8000  # effectif demandé, limité par la distance minimale de placement
-
-# ------------------
-# Condition CFL et pas de temps
-# ------------------
-# Pas de temps EXTERNE de la boucle : fixe, piloté par la biochimie et le coût
-# par cellule (PAS par la diffusion). La diffusion est sous-cyclée (voir ci-dessous).
-DELTA_T = delta_t_diff
-dt_base = DELTA_T
-
-# Sous-cyclage de la diffusion pour respecter la CFL 2D explicite :
-# stabilité du stencil 5 points => D_eff * dt <= 0.25 ; on prend 0.2 (marge 20 %).
-# ATTENTION : l'ancienne formule utilisait 0.5 (limite 1D), 2× trop permissive en 2D
-# → divergence dès D_CAMP > ~2000. Corrigé ici. D_CAMP élevé ⇒ plusieurs pas internes.
-dt_diff_max = 0.2 * (GRID_RESOLUTION ** 2) / max(D_CAMP, D_PDE)
-N_DIFF_SUBSTEPS = max(1, int(math.ceil(DELTA_T / dt_diff_max)))
-dt_diff_sub = DELTA_T / N_DIFF_SUBSTEPS
-
-# Conversion explicite en int pour éviter toute ambiguïté
-ratio_prod      = int(round(delta_t_prod / dt_base))
-ratio_mouvement = int(round(delta_t_mvt  / dt_base))
-
-if not math.isclose(delta_t_prod / dt_base, ratio_prod, rel_tol=1e-6):
-    print("Attention: delta_t_prod / dt_base n'est pas un entier exact.")
-
-# ------------------
-# Paramètres cinétiques (mouvement)
-# ------------------
-velocity_magnitude_pop1 = 0.7 # 0.25
-ECART_TYPE_POP1 = 0.5
-NOISE_POP_1 = 1.0
-TAU_POP_1 = 5
-PERSISTENCE_POP1 = 1.0
-
-velocity_magnitude_pop2 = 0.5 # 0.5
-ECART_TYPE_POP2 = 0.2
-NOISE_POP_2 = 1.0
-TAU_POP_2 = 5
-PERSISTENCE_POP2 = 1.0
-
-MIN_DISTANCE_INIT = 1.5 * R_EQ
-
-pop1 = N_CELLS // 2
-pop2 = N_CELLS - pop1
-
-
-# ============================================
-# 2) Fonctions utilitaires
-# ============================================
-
-def compute_forces_celllist(pos_np, L, Req, R0, Frep, Fadh, coeff_rep):
+    Afficher les valeurs réellement utilisées avec --etape3 --resume.
     """
-    Calcule les forces de répulsion et d'adhésion entre voisins à distance
-    inférieure à R0, avec des conditions aux limites périodiques.
+    # 1. Surface observée et durée
+    size: int = 1000  # Côté du domaine carré périodique (µm).
+    cells: int = 4600  # Hors confluence. Aux étapes 2 et 3, le programme calcule (size / 10)².
+    seed: int = 42  # Graine des tirages aléatoires, à garder identique pour comparer deux essais.
+    duration: float = 500  # Durée totale simulée (min).
+    # 2. Grille de calcul du cAMP. Une maille est un petit carré où on calcule une concentration.
+    # Sur 1 mm de côté, dx=10 donne 100 × 100 carrés. Avec dx=5, on suit les mêmes
+    # cellules sur 200 × 200 carrés. Le diamètre cellulaire reste fixé à 10 µm.
+    dx: int = 5#10  # Côté du carré en µm. Valeurs possibles : 1, 2, 5 ou 10.
+    sample: float = 0.1  # Intervalle entre deux états enregistrés (min). 0,1 min équivaut à 6 s.
+    # 3. Disque central du scénario historique. Inactif aux étapes 2 et 3.
+    radius: float = 160  # Rayon du disque central (µm). Zéro désactive le foyer.
+    occupancy: float = 0.8  # Fraction initiale de sites occupés dans le disque, de 0 à 1.
+    # Active le relais. Si faux, coupe la synthèse induite aux étapes 2 et 3 ou limite l’export au foyer dans le scénario initial.
+    relay: bool = True
+    # La cinétique commune à la cellule et au tapis est dans biochimie.py.
+    diffusion: float = 24000  # Plus ce coefficient est grand, plus le cAMP s’étale vite (µm²/min).
+    sigma_center: float | None = None  # Activité de synthèse des cellules du foyer (min⁻¹). None conserve sigma.
+    # 4. Qui lance une vague ? Chaque cellule peut être tirée au sort, même plusieurs fois.
+    # Une tentative stimule sa production. Elle peut échouer si la cellule récupère encore.
+    stage2: bool = False  # Tapis confluent immobile, sans foyer imposé.
+    stage3: bool = False  # Tapis initialement confluent avec migration et relais couplés.
+    rate: float = 2.0  # Sur 1 mm², une tentative par minute en moyenne, à des instants aléatoires.
+    pulse: float = 0.5  # Stimulation d’une cellule pendant 30 s. La durée de la vague dépend du relais.
+    # None = tirages pendant toute la simulation. 0 = aucune tentative.
+    # 1, 2 ou 3 = un seul groupe central à 1 min, avec 9 s entre cellules, puis plus de tirage.
+    starters: int = 3 # | None = None
+    # 5. Mouvement. speed1, speed2 et sensitivity ne servent que dans l’ancien mode --mobile.
+    mobile: bool = False  # Active les déplacements, automatiquement à l’étape 3.
+    move_dt: float = 0.1  # Intervalle entre deux mises à jour des positions (min).
+    speed1: float = 0.7  # Vitesse libre de la première population du mode mobile historique (µm/min).
+    speed2: float = 0.5  # Vitesse libre de la seconde population du mode mobile historique (µm/min).
+    sensitivity: float = 3.0  # Gain de réorientation vers le gradient du mode mobile historique (min⁻¹).
+    # Propulsion libre et dérive maximale du tapis mobile en µm/min.
+    walk_speed: float = 2.  # Étape 3, vitesse de marche persistante avant contacts (µm/min).
+    chem_speed: float = 4.  # Étape 3, dérive maximale vers le cAMP (µm/min). Zéro désactive la chimiotaxie.
+    # Étape 3, témoin atténuant l’effet de la densité sur le dépôt à flux total conservé.
+    compensate_density: bool = False
+
+    @property
+    def sheet(self):
+        return self.stage2 or self.stage3
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.seed < 0:
+            raise ValueError("Utiliser une graine positive ou nulle.")
+        if self.size <= 0 or self.size % CELL_SIZE or self.dx <= 0 or CELL_SIZE % self.dx:
+            raise ValueError("Le domaine doit être un multiple de 10 µm et dx doit diviser 10.")
+        if not 0 < self.cells <= (self.size // CELL_SIZE)**2:
+            raise ValueError("Effectif incompatible avec le nombre de sites.")
+        if not 0 <= self.radius <= self.size / 2 or not 0 <= self.occupancy <= 1:
+            raise ValueError("Rayon ou occupation du centre hors limites.")
+        if self.sigma_center is not None and (self.sigma_center < 0 or not self.radius):
+            raise ValueError("Le foyer actif nécessite un rayon positif et une synthèse non négative.")
+        if self.sheet:
+            if self.stage2 == self.stage3 or self.mobile != self.stage3:
+                raise ValueError("Le tapis est fixe à l'étape 2 et mobile à l'étape 3.")
+            if self.radius or self.cells != (self.size // CELL_SIZE)**2:
+                raise ValueError("Le tapis doit être initialement confluent, sans disque central.")
+            if self.rate < 0 or self.starters not in (None, 0, 1, 2, 3) or (self.starters or 0) > self.cells:
+                raise ValueError("Taux négatif ou nombre de départs hors de 0 à 3.")
+            steps(self.pulse, self.dt)
+            if self.starters:
+                steps(1, self.dt)
+            if self.starters and self.starters > 1:
+                steps(0.15, self.dt)
+        elif not self.relay and not self.radius:
+            raise ValueError("Le témoin sans relais nécessite un foyer de rayon positif.")
+        if min(self.diffusion, self.speed1, self.speed2, self.walk_speed, self.chem_speed) < 0:
+            raise ValueError("Diffusion et vitesses doivent être positives ou nulles.")
+        steps(self.sample, self.dt)
+        steps(self.duration, self.sample)
+        if self.mobile:
+            steps(self.move_dt, self.dt)
+        if self.stage3:
+            steps(self.sample, self.move_dt)
+            if self.move_dt > .1 or (self.walk_speed + self.chem_speed) * self.move_dt > CELL_SIZE / 4:
+                raise ValueError("Réduire le pas mécanique pour résoudre les déplacements et les contacts.")
+
+
+# Étape 2 : biochimie de l'étape 1 ajustée pour le tapis. Un pas de calcul dure 3 s.
+TAPIS = Params(**asdict(replace(CANDIDATE, dt=.05, K_activation_nM=30, basal=4e-5, k_e=7.6)),
+               stage2=True, cells=10000, occupancy=1, radius=0)
+TAPIS_MOBILE = replace(TAPIS, stage2=False, stage3=True, mobile=True)
+
+
+def initiations(p):
+    """Liste ordonnée de (pas de début, cellule). Les pas sont numérotés depuis zéro."""
+    if not p.sheet:
+        return []
+    if p.starters is not None:
+        # Témoin reproductible, cellules voisines distantes de 10 µm.
+        n = p.size // CELL_SIZE
+        mid = n // 2 * (n + 1)
+        ids = (mid, mid-1, mid-n)
+        return [(round((1 + i*.15) / p.dt), j) for i, j in enumerate(ids[:p.starters])
+                if 1 + i*.15 < p.duration]
+    rate = p.rate * (p.size / 1000)**2
+    events = []
+    if rate:
+        rng = np.random.default_rng(p.seed)
+        t = rng.exponential(1 / rate)
+        while t < p.duration:
+            events.append((int(t / p.dt), int(rng.integers(p.cells))))
+            t += rng.exponential(1 / rate)
+    return events
+
+
+def placement(p, rng):
+    n = p.size // CELL_SIZE
+    sites = (np.indices((n, n)).reshape(2, -1).T + 0.5) * CELL_SIZE
+    if p.cells == len(sites):
+        return sites
+    if p.radius == 0:
+        return rng.choice(sites, p.cells, replace=False)
+    inside = np.linalg.norm(sites - p.size / 2, axis=1) < p.radius
+    count = round(p.occupancy * inside.sum())
+    if not 0 <= p.cells - count <= (~inside).sum():
+        raise ValueError("Effectif incompatible avec la zone dense. Réduire son rayon ou son occupation.")
+    center = rng.choice(sites[inside], count, replace=False)
+    outer = rng.choice(sites[~inside], p.cells - count, replace=False)
+    return np.vstack([center, outer])
+
+
+def mapping(pos, p):
+    """Fraction du carré de chaque cellule dans chaque maille du tore.
+
+    La même matrice sert à lire le champ et, transposée, à répartir les
+    sécrétions. Chaque ligne somme à un, y compris au bord du domaine.
     """
-    N = pos_np.shape[0]
-    forces = np.zeros((N, 2), dtype=np.float64)
-    pos_wrapped = np.mod(pos_np, L)                      # cKDTree périodique exige [0, L)
-    tree = cKDTree(pos_wrapped, boxsize=L)
-    pairs = tree.query_pairs(r=R0, output_type='ndarray')  # (P,2), i<j, distinctes
-    if len(pairs) == 0:
-        return forces
-
-    i = pairs[:, 0]
-    j = pairs[:, 1]
-    # Vecteur j -> i en image minimale (== coordinates_diff[i,j] de la version pleine)
-    dij = pos_np[i] - pos_np[j]
-    dij = np.mod(dij + L / 2.0, L) - L / 2.0
-    R = np.sqrt((dij ** 2).sum(axis=1))
-    R = np.clip(R, 1e-6, None)
-
-    fmag = np.zeros_like(R)
-    adh = (R < R0) & (R > Req)
-    rep = (R <= Req)
-    # Force d’adhésion = -(Fadh/(R0-Req))·(R-Req)  (négatif dans la plage adhésive)
-    fmag[adh] = -((Fadh / (R0 - Req)) * R[adh] - Fadh * Req / (R0 - Req))
-    fmag[rep] = -Frep * coeff_rep * (1.0 / Req - 1.0 / R[rep])
-
-    unit_ji = dij / R[:, None]              # dirige de j vers i
-    f_on_i = fmag[:, None] * unit_ji        # force sur i (== force[i,j]·directions[i,j])
-    # Les forces des deux cellules sont opposées.
-    np.add.at(forces, i, f_on_i)
-    np.add.at(forces, j, -f_on_i)
-    return forces
+    n = p.size // p.dx
+    width = CELL_SIZE // p.dx
+    start = (pos - CELL_SIZE / 2) / p.dx
+    if width == 1:
+        # À la résolution usuelle, quatre poids bilinéaires suffisent, même au bord.
+        base = np.floor(start).astype(int)
+        x, y = (start - base).T
+        a, b = (base % n).T
+        c, d = (base + 1).T % n
+        weights = np.column_stack(((1-x)*(1-y), (1-x)*y, x*(1-y), x*y))
+        cols = np.column_stack((a*n+b, a*n+d, c*n+b, c*n+d))
+        return csr_matrix((weights.ravel(), cols.ravel(), np.arange(len(pos)+1)*4),
+                          shape=(len(pos), n*n))
+    idx = np.floor(start).astype(int)[:, :, None] + np.arange(width + 1)
+    left = np.maximum(idx, start[:, :, None])
+    right = np.minimum(idx + 1, start[:, :, None] + width)
+    w = np.maximum(0, right - left) / width
+    weights = w[:, 0, :, None] * w[:, 1, None, :]
+    col = (idx[:, 0, :, None] % n) * n + idx[:, 1, None, :] % n
+    row, a, b = np.nonzero(weights)
+    return csr_matrix((weights[row, a, b], (row, col[row, a, b])), shape=(len(pos), n*n))
 
 
-# -------------------------------------
-# Fonctions cAMP/PDE (Martiel–Goldbeter)
-# -------------------------------------
-
-def diffuse_np(grid, D, dt):
-    """
-    Diffusion spatiale 2D avec laplacien discret (voisinage 4) et BC périodiques.
-    """
-    laplacian = (
-        np.roll(grid,  1, axis=0) + np.roll(grid, -1, axis=0) +
-        np.roll(grid,  1, axis=1) + np.roll(grid, -1, axis=1)
-        - 4.0 * grid
-    )
-    return grid + D * laplacian * dt
+def propagator(p):
+    """Solution du champ périodique pour une source constante sur un pas."""
+    n = p.size // p.dx
+    f = np.sin(np.pi * np.fft.fftfreq(n))**2
+    # Valeurs propres de -D Laplacien + k_e sur la grille à cinq points.
+    rates = p.k_e + 4 * p.diffusion / p.dx**2 * (f[:, None] + f[None, :n//2+1])
+    decay, gain = medium_step_coefficients(p, rates)
+    return decay, gain * (CELL_SIZE / p.dx)**2
 
 
-# ============================================
-# 3) Classes
-# ============================================
-
-class CellAgent:
-    """
-    Représente une cellule Dictyostelium avec :
-    - Position et vitesse dans un espace 2D
-    - Direction de déplacement avec persistance et bruit
-    - État interne Martiel-Goldbeter : AMPc intracellulaire (b), récepteurs actifs (r_T)
-    """
-    _id_counter = 0
-
-    def __init__(self, position, velocity, velocity_magnitude, space_size,
-                 tau, noise, persistence, pop_tag="Unknown"):
-        self.id = CellAgent._id_counter
-        CellAgent._id_counter += 1
-
-        self.position = position.clone().to(device)
-        self.velocity = velocity.clone().to(device)
-        self.velocity_magnitude = velocity_magnitude
-        self.space_size = space_size
-        self.tau = tau
-        self.noise = noise
-        self.persistence = persistence
-        self.direction = torch.nn.functional.normalize(velocity, p=2, dim=0)
-        self.pop = pop_tag
-
-        self.b = 0.0
-        self.r_T = 1.0
-        self.pde_production_level = 0.0
-        self.last_cAMP = 0.0
-        self.f0_AC = 0.0   # activité basale éventuelle de l'AC
-        self.is_pioneer = False
-        self.A_pioneer = 0.0
-        self.pulse_active = False
-        self.pulse_timer = 0.0
-        self.relay_activated = False
-        self.A_relay = 0.0
+def forces(pos, size):
+    """Répulsion sous 8 µm, adhésion entre 8 et 12 µm, bords périodiques."""
+    i, j = cKDTree(pos, boxsize=size).query_pairs(12, output_type="ndarray").T
+    delta = pos[i] - pos[j]
+    delta -= size * np.rint(delta / size)
+    d = np.maximum(np.linalg.norm(delta, axis=1), 1e-6)
+    strength = np.where(d < 8, 750 * (1 / d - 1 / 8), -25 * (d - 8) / 4)
+    pair = delta * (strength / d)[:, None]
+    force = np.zeros_like(pos)
+    np.add.at(force, i, pair)
+    np.add.at(force, j, -pair)
+    return force
 
 
-class Population:
-    """
-    Génère une population de cellules avec une distance minimale garantie.
-    Utilise un hachage spatial (O(N) moyen) au lieu d'une vérification O(N²).
-    """
-
-    def __init__(self, num_cells, space_size, velocity_magnitude, tau, noise,
-                 ecart_type, persistence, min_distance, req, pop_tag,
-                 existing_cells=None):
-        self.num_cells = num_cells
-        self.space_size = space_size
-        self.velocity_magnitude = velocity_magnitude
-        self.tau = tau
-        self.noise = noise
-        self.ecart_type = ecart_type
-        self.persistence = persistence
-        self.req = req
-        self.min_distance = min_distance
-        self.pop_tag = pop_tag
-        self.existing_cells = existing_cells if existing_cells is not None else []
-        self.cells = []
-        self.initialize_cells()
-
-    def initialize_cells(self):
-        """
-        Place les cellules aléatoirement avec un hachage spatial pour
-        vérifier efficacement les distances minimales (O(N) moyen).
-        """
-        max_attempts = 100
-        cell_size = self.min_distance  # côté de chaque case de la grille spatiale
-        spatial_hash: dict = {}
-
-        def grid_key(pos):
-            return (int(pos[0] / cell_size), int(pos[1] / cell_size))
-
-        def has_conflict(candidate_np):
-            gx, gy = grid_key(candidate_np)
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    for existing_pos in spatial_hash.get((gx + dx, gy + dy), []):
-                        if np.linalg.norm(candidate_np - existing_pos) < self.min_distance:
-                            return True
-            return False
-
-        def register(pos_np):
-            key = grid_key(pos_np)
-            spatial_hash.setdefault(key, []).append(pos_np)
-
-        # Enregistrer les cellules déjà placées (autres populations)
-        for other in self.existing_cells:
-            register(other.position.cpu().numpy())
-
-        for _ in range(self.num_cells):
-            placed = False
-            for _ in range(max_attempts):
-                candidate = torch.rand(2, device=device) * self.space_size
-                candidate_np = candidate.cpu().numpy()
-                if not has_conflict(candidate_np):
-                    direction = torch.nn.functional.normalize(
-                        torch.empty(2, device=device).uniform_(-1, 1), dim=0
-                    )
-                    speed = torch.normal(
-                        mean=self.velocity_magnitude, std=self.ecart_type, size=(1,)
-                    ).item()
-                    velocity = direction * speed
-                    new_cell = CellAgent(
-                        candidate, velocity, speed, self.space_size,
-                        self.tau, self.noise, self.persistence, pop_tag=self.pop_tag
-                    )
-                    self.cells.append(new_cell)
-                    register(candidate_np)
-                    placed = True
-                    break
-            if not placed:
-                print(f"Avertissement: impossible de placer une cellule "
-                      f"dans {self.pop_tag} après {max_attempts} essais.")
+def move(pos, angle, speed, gamma, previous, read, p, rng):
+    """Marche persistante et biais vers le front montant, en géométrie périodique."""
+    c = read @ gamma.ravel()
+    grad = np.column_stack([
+        read @ ((np.roll(gamma, -1, ax) - np.roll(gamma, 1, ax)) / (2 * p.dx)).ravel()
+        for ax in (0, 1)
+    ])
+    # Différence de fraction de récepteurs liés sur un diamètre de cellule.
+    contrast = CELL_SIZE * grad / (1 + c[:, None])**2
+    direction = np.column_stack([np.cos(angle), np.sin(angle)])
+    turn = direction[:, 0] * contrast[:, 1] - direction[:, 1] * contrast[:, 0]
+    angle += p.sensitivity * np.where(c > previous, turn, 0) * p.move_dt
+    angle += rng.normal(0, np.sqrt(p.move_dt), p.cells)
+    velocity = speed[:, None] * np.column_stack([np.cos(angle), np.sin(angle)])
+    pos[:] = (pos + p.move_dt * (velocity + 0.005 * forces(pos, p.size))) % p.size
+    return c
 
 
-# ============================================
-# 4) Fonctions de visualisation
-# ============================================
+def simulate(p, events=None, migration=None):
+    """Produit des états échantillonnés sans écrire sur disque."""
+    rng = np.random.default_rng(p.seed)
+    pos = placement(p, rng)
+    # L'activité est attachée aux cellules, même si elles quittent le foyer.
+    center = np.linalg.norm(pos - p.size / 2, axis=1) < p.radius
+    sigma = p.sigma if p.sigma_center is None else np.where(center, p.sigma_center, p.sigma)
+    aligned = not p.mobile and p.dx == CELL_SIZE and p.cells == (p.size // CELL_SIZE)**2
+    if not aligned:
+        read = mapping(pos, p)
+        deposit = read.T
+    active_steps = {}
+    if p.sheet:
+        length = steps(p.pulse, p.dt)
+        if events is None:
+            events = initiations(p)
+        for start, cell in events:
+            for i in range(start, start + length):
+                active_steps.setdefault(i, []).append(cell)
+    # Le témoin historique restreint l'export au foyer. À l'étape 2, seule
+    # l'activation par le cAMP est coupée, en conservant les mêmes tentatives.
+    respond = p.relay or not p.sheet
+    focus_only = not p.relay and not p.sheet
+    decay, gain = propagator(p)
+    n = p.size // p.dx
+    gamma = np.zeros((n, n))
+    beta = np.zeros(p.cells)
+    r = np.full(p.cells, R0)
+    if p.mobile:
+        motion = steps(p.move_dt, p.dt)
+    if p.stage3:
+        migration = migration or Migration(p)
+        event_index = 0
+    elif p.mobile:
+        angle = rng.uniform(-np.pi, np.pi, p.cells)
+        pop = rng.permutation(p.cells) < p.cells // 2
+        speed = np.where(pop, p.speed1, p.speed2)
+        previous = np.zeros(p.cells)
 
-def plot_cells_and_fields(cells, camp_grid, pde_grid, iteration, time_now,
-                          space_size, path_saving=None):
-    """Trace un triptyque : positions des cellules, champ cAMP, champ PDE."""
-    from matplotlib.colors import LogNorm
-
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6), constrained_layout=True)
-
-    ax = axes[0]
-    ax.set_title(f"Positions des cellules (t={time_now:.2f} min)")
-    ax.set_xlim(0, space_size)
-    ax.set_ylim(0, space_size)
-    ax.set_aspect('equal')
-
-    xvals_pop1 = [c.position[0].item() for c in cells if c.pop == "Population 1"]
-    yvals_pop1 = [c.position[1].item() for c in cells if c.pop == "Population 1"]
-    xvals_pop2 = [c.position[0].item() for c in cells if c.pop == "Population 2"]
-    yvals_pop2 = [c.position[1].item() for c in cells if c.pop == "Population 2"]
-    xvals_pioneer = [c.position[0].item() for c in cells if c.is_pioneer]
-    yvals_pioneer = [c.position[1].item() for c in cells if c.is_pioneer]
-
-    b_max = q_s / k_t
-    emission_label_added = False
-    emitting_x = []
-    emitting_y = []
-    for cell in cells:
-        b_frac = cell.b / b_max if b_max > 0 else 0.0
-        emits_camp = cell.pulse_active or (b_frac >= CAMP_EMISSION_B_FRAC_THRESHOLD)
-        if emits_camp:
-            emitting_x.append(cell.position[0].item())
-            emitting_y.append(cell.position[1].item())
-            emission_patch = patches.Circle(
-                (cell.position[0].item(), cell.position[1].item()),
-                R_EQ,
-                facecolor='limegreen',
-                edgecolor='none',
-                alpha=0.25,
-                label="Émission cAMP" if not emission_label_added else None,
-                zorder=1,
-            )
-            ax.add_patch(emission_patch)
-            emission_label_added = True
-
-    ax.scatter(xvals_pop1, yvals_pop1, s=10, color='blue', alpha=0.6, label="Population 1", zorder=3)
-    ax.scatter(xvals_pop2, yvals_pop2, s=10, color='red',  alpha=0.6, label="Population 2", zorder=3)
-    if xvals_pioneer:
-        ax.scatter(
-            xvals_pioneer, yvals_pioneer,
-            s=24,
-            facecolor='yellow',
-            edgecolor='black',
-            linewidth=0.4,
-            alpha=0.95,
-            label="Pionnières",
-            zorder=5,
-        )
-    if emitting_x:
-        ax.scatter(
-            emitting_x, emitting_y,
-            s=34,
-            facecolor='none',
-            edgecolor='limegreen',
-            linewidth=1.0,
-            alpha=0.95,
-            label="_nolegend_",
-            zorder=6,
-        )
-    for cell in cells:
-        circle = patches.Circle(
-            (cell.position[0].item(), cell.position[1].item()),
-            R_EQ, fill=False, edgecolor='black', linestyle='dotted', alpha=0.5,
-            zorder=4,
-        )
-        ax.add_patch(circle)
-    ax.legend()
-
-    extent = [0, space_size, 0, space_size]
-
-    ax1 = axes[1]
-    ax1.set_title("Champ de cAMP (échelle log)")
-    ax1.set_aspect('equal')
-    cAMP_img = ax1.imshow(
-        camp_grid.T, origin='lower', extent=extent,
-        cmap='viridis', norm=LogNorm(vmin=1e-10, vmax=1e-3)
-    )
-    plt.colorbar(cAMP_img, ax=ax1, label="Concentration de cAMP (M)", shrink=0.8)
-
-    ax2 = axes[2]
-    ax2.set_title("Champ de PDE")
-    ax2.set_aspect('equal')
-    PDE_img = ax2.imshow(
-        pde_grid.T, origin='lower', extent=extent,
-        cmap='plasma', vmin=0, vmax=1e-4
-    )
-    plt.colorbar(PDE_img, ax=ax2, shrink=0.8)
-
-    if path_saving:
-        plt.savefig(os.path.join(path_saving, f"frame_{iteration}.png"), dpi=200)
-    plt.close(fig)
+    stride = steps(p.sample, p.dt)
+    yield 0, pos.copy(), gamma * K_R, beta * K_R, r
+    for step in range(1, steps(p.duration, p.dt) + 1):
+        # Décomposition symétrique cellule / champ / cellule.
+        active = active_steps.get(step - 1)
+        if p.stage3 and active:
+            while event_index < len(events) and events[event_index][0] == step - 1:
+                start, cell = events[event_index]
+                migration.starts.append((round(start * p.dt, 9), cell, *pos[cell]))
+                event_index += 1
+        local = gamma.ravel() if aligned else read @ gamma.ravel()
+        r, beta = cell_step(r, beta, local, p, p.dt / 2, sigma, active, relay=respond)
+        secretion = beta * center if focus_only else beta
+        source = (secretion if aligned else deposit @ secretion).reshape(n, n)
+        if p.stage3 and p.compensate_density:
+            source = compensate(source, migration.relative)
+        gamma = irfft2(decay * rfft2(gamma) + gain * rfft2(source), s=gamma.shape)
+        local = gamma.ravel() if aligned else read @ gamma.ravel()
+        r, beta = cell_step(r, beta, local, p, p.dt / 2, sigma, active, relay=respond)
+        if p.mobile and step % motion == 0:
+            if p.stage3:
+                migration.advance(pos, gamma, read)
+            else:
+                previous = move(pos, angle, speed, gamma, previous, read, p, rng)
+            read = mapping(pos, p)
+            deposit = read.T
+            if p.stage3:
+                migration.update_density(read)
+        if step % stride == 0:
+            yield step, pos.copy(), gamma * K_R, beta * K_R, r
 
 
-# ============================================
-# 5) Sauvegarde et chargement d'état
-# ============================================
-
-def save_simulation_parameters(output_path, timestamp, cells):
-    """Enregistre les paramètres et les effectifs effectivement placés."""
-    filename = output_path / "simulation_parameters.txt"
-    with open(filename, "w") as f:
-        f.write("# ============================================\n")
-        f.write("# PARAMÈTRES DE SIMULATION\n")
-        f.write("# ============================================\n\n")
-        f.write(f"timestamp = {timestamp}\n")
-        f.write(f"GENERAL_PATH = '{output_path.parent}/'\n")
-        f.write(f"PATH = '{output_path}/'\n")
-        f.write(f"use_saved_state = {use_saved_state}\n")
-        f.write(f"save_new_initial_state = {save_new_initial_state}\n")
-        f.write(f"save_snapshot_flag = {save_snapshot_flag}\n")
-        f.write(f"use_saved_snap_shot = {use_saved_snap_shot}\n\n")
-
-        f.write(f"SPACE_SIZE = {SPACE_SIZE}\n")
-        f.write(f"TIME_SIMU = {TIME_SIMU}\n")
-        f.write(f"PLOT_INTERVAL = {PLOT_INTERVAL}\n")
-        f.write(f"FIELD_DUMP_INTERVAL = {FIELD_DUMP_INTERVAL}\n")
-        f.write(f"LOG_EVERY_MVT = {LOG_EVERY_MVT}\n")
-        f.write(f"N_DIFF_SUBSTEPS = {N_DIFF_SUBSTEPS}\n")
-        f.write(f"delta_t_diff = {delta_t_diff}\n")
-        f.write(f"delta_t_prod = {delta_t_prod}\n")
-        f.write(f"delta_t_mvt = {delta_t_mvt}\n")
-        f.write(f"DELTA_T = {DELTA_T}\n\n")
-
-        f.write(f"MU = {MU}\n")
-        f.write(f"F_REP = {F_REP}\n")
-        f.write(f"F_ADH = {F_ADH}\n")
-        f.write(f"R_EQ = {R_EQ}\n")
-        f.write(f"R_0 = {R_0}\n")
-        f.write(f"COEFF_REP = {COEFF_REP}\n")
-        f.write(f"FLUCTUATION_FACTOR = {FLUCTUATION_FACTOR}\n\n")
-
-        f.write(f"GRID_RESOLUTION = {GRID_RESOLUTION}\n")
-        f.write(f"D_CAMP = {D_CAMP}\n")
-        f.write(f"D_PDE = {D_PDE}\n")
-        f.write(f"rho = {rho}\n")
-        f.write(f"alpha0 = {alpha0}\n")
-        f.write(f"J = {J}\n")
-        f.write(f"k_PDE = {k_PDE}\n")
-        f.write(f"PDE_inhibition_threshold = {PDE_inhibition_threshold}\n")
-        f.write(f"PDE_threshold = {PDE_threshold}\n")
-        f.write(f"PDE_rate = {PDE_rate}\n")
-        f.write(f"PDE_decay = {PDE_decay}\n")
-        f.write(f"hill_n_PDE = {hill_n_PDE}\n\n")
-
-        f.write(f"F1_base = {F1_base}\n")
-        f.write(f"F2_base = {F2_base}\n")
-        f.write(f"N_HILL = {N_HILL}\n")
-        f.write(f"K_h = {K_h}\n")
-        f.write(f"q_s = {q_s}\n")
-        f.write(f"k_t = {k_t}\n")
-        f.write(f"K_relay = {K_relay}\n")
-        f.write(f"CAMP_EMISSION_B_FRAC_THRESHOLD = {CAMP_EMISSION_B_FRAC_THRESHOLD}\n\n")
-        f.write(f"PIONEER_FRACTION = {PIONEER_FRACTION}\n")
-        f.write(f"PIONEER_A_INITIAL = {PIONEER_A_INITIAL}\n")
-        f.write(f"PIONEER_A_MIN = {PIONEER_A_MIN}\n")
-        f.write(f"PIONEER_A_MAX = {PIONEER_A_MAX}\n")
-        f.write(f"PIONEER_A_TRIGGER = {PIONEER_A_TRIGGER}\n")
-        f.write(f"PIONEER_A_RESET = {PIONEER_A_RESET}\n")
-        f.write(f"PIONEER_A_RECOVERY = {PIONEER_A_RECOVERY}\n")
-        f.write(f"PIONEER_PULSE_DURATION = {PIONEER_PULSE_DURATION}\n")
-        f.write(f"PIONEER_PULSE_STRENGTH = {PIONEER_PULSE_STRENGTH}\n")
-        f.write(f"F0_PIONEER_BASE = {F0_PIONEER_BASE}\n")
-        f.write(f"F0_RELAY_BASE = {F0_RELAY_BASE}\n\n")
-
-        f.write(f"RELAY_CAMP_TRIGGER = {RELAY_CAMP_TRIGGER}\n")
-        f.write(f"RELAY_REARM_CAMP = {RELAY_REARM_CAMP}\n")
-        f.write(f"RELAY_REARM_PDE = {RELAY_REARM_PDE}\n")
-        f.write(f"RELAY_A_MIN = {RELAY_A_MIN}\n")
-        f.write(f"RELAY_A_MAX = {RELAY_A_MAX}\n")
-        f.write(f"RELAY_A_TRIGGER = {RELAY_A_TRIGGER}\n")
-        f.write(f"RELAY_A_RESET = {RELAY_A_RESET}\n")
-        f.write(f"RELAY_A_RECOVERY = {RELAY_A_RECOVERY}\n")
-        f.write(f"RELAY_RT_RETRIGGER = {RELAY_RT_RETRIGGER}\n")
-        f.write(f"RELAY_PULSE_DURATION = {RELAY_PULSE_DURATION}\n")
-        f.write(f"RELAY_PULSE_STRENGTH = {RELAY_PULSE_STRENGTH}\n\n")
-
-        f.write(f"N_CELLS = {N_CELLS}\n")
-        f.write(f"N_CELLS_PLACED = {len(cells)}\n")
-        f.write(f"N_PIONEERS_PLACED = {sum(c.is_pioneer for c in cells)}\n")
-        f.write(f"MIN_DISTANCE_INIT = {MIN_DISTANCE_INIT}\n\n")
-
-        f.write(f"velocity_magnitude_pop1 = {velocity_magnitude_pop1}\n")
-        f.write(f"ECART_TYPE_POP1 = {ECART_TYPE_POP1}\n")
-        f.write(f"NOISE_POP_1 = {NOISE_POP_1}\n")
-        f.write(f"TAU_POP_1 = {TAU_POP_1}\n")
-        f.write(f"PERSISTENCE_POP1 = {PERSISTENCE_POP1}\n")
-        f.write(f"velocity_magnitude_pop2 = {velocity_magnitude_pop2}\n")
-        f.write(f"ECART_TYPE_POP2 = {ECART_TYPE_POP2}\n")
-        f.write(f"NOISE_POP_2 = {NOISE_POP_2}\n")
-        f.write(f"TAU_POP_2 = {TAU_POP_2}\n")
-        f.write(f"PERSISTENCE_POP2 = {PERSISTENCE_POP2}\n\n")
-
-        f.write(f"CHI_CHEMO = {CHI_CHEMO}\n")
-        f.write(f"ALPHA_CHEMO = {ALPHA_CHEMO}\n")
-        f.write(f"LAMBDA_CHEMO = {LAMBDA_CHEMO}\n")
-        f.write(f"BETA_CHEMO_DERIV = {BETA_CHEMO_DERIV}\n")
-        f.write(f"MIN_CAMP_SENSITIVITY = {MIN_CAMP_SENSITIVITY}\n")
-        f.write(f"pop1 = {pop1}\n")
-        f.write(f"pop2 = {pop2}\n\n")
-        f.write("# Fin des paramètres de simulation.\n")
-
-    print(f"Paramètres sauvegardés dans '{filename}'.\n")
+def resume(p):
+    """Décrire les réglages effectifs et les tentatives avant de calculer les vagues."""
+    n = p.size // p.dx
+    print(f"Grille du cAMP : {n} × {n} carrés de {p.dx} µm de côté, une concentration par carré.")
+    print(f"Durée : {p.duration:g} min. Calcul toutes les {60*p.dt:g} s, mesure toutes les {60*p.sample:g} s.")
+    if not p.sheet:
+        print("Scénario historique. Pour le tapis mobile avec départs aléatoires, utiliser --etape3.")
+        return
+    events = initiations(p)
+    if p.starters is None:
+        print(f"Départs aléatoires : {p.rate*(p.size/1000)**2:g} tentative(s)/min en moyenne sur tout le tapis.")
+    else:
+        print(f"Essai unique : {p.starters} cellule(s) au centre, sans tirages ultérieurs.")
+    print(f"Graine {p.seed} : {len(events)} tentatives prévues de {60*p.pulse:g} s, "
+          f"dont {sum(i == 0 for i, _ in events)} au démarrage.")
+    if events:
+        first = events[0][0]
+        ids = [str(j) for i, j in events if i == first]
+        print(f"Premier pas avec stimulation à {first*p.dt:g} min. Identifiants : {', '.join(ids)}.")
+    print("Une tentative ne garantit pas une vague. Le relais est " + ("actif." if p.relay else "désactivé."))
+    if p.stage3:
+        print(f"Marche libre : {p.walk_speed:g} µm/min. Dérive maximale vers le cAMP : {p.chem_speed:g} µm/min.")
 
 
-def save_initial_state(cells, filename="initial_state.pkl"):
-    """Sauvegarde l'état initial des cellules."""
-    state_data = [
-        {
-            'id': cell.id,
-            'position': cell.position.cpu().numpy(),
-            'velocity': cell.velocity.cpu().numpy(),
-            'direction': cell.direction.cpu().numpy(),
-            'velocity_magnitude': cell.velocity_magnitude,
-            'b': cell.b,
-            'r_T': cell.r_T,
-            'pop': cell.pop,
-            'f0_AC': cell.f0_AC,
-            'is_pioneer': cell.is_pioneer,
-            'A_pioneer': cell.A_pioneer,
-            'pulse_active': cell.pulse_active,
-            'pulse_timer': cell.pulse_timer,
-            'relay_activated': cell.relay_activated,
-            'A_relay': cell.A_relay,
-        }
-        for cell in cells
-    ]
-    with open(filename, "wb") as f:
-        pickle.dump(state_data, f)
-    print(f"État initial sauvegardé dans '{filename}'")
+def run(p, root, light=False, trajectories=False):
+    """Enregistrer les champs et quelques états cellulaires, ou seulement le bilan."""
+    start = perf_counter()
+    events = initiations(p)
+    tracker = propagation.Fronts(p) if p.sheet else None
+    if tracker is None:
+        radii, profile = rings(p.size // p.dx, p.dx)
+    migration = Migration(p) if p.stage3 else None
+    states = simulate(p, events, migration)
+    initial = next(states)  # vérifier le placement avant de créer le dossier
+    folder = root / datetime.now().strftime("simu_%Y-%m-%d_%H-%M-%S_%f")
+    folder.mkdir(parents=True)
+    metadata = dict(asdict(p), k2=p.off_bound, SPACE_SIZE=p.size, GRID_RESOLUTION=p.dx,
+                    N_CELLS_PLACED=p.cells, K_R=K_R, CELL_SIZE=CELL_SIZE,
+                    initial_coverage=p.cells / (p.size // CELL_SIZE)**2,
+                    light=light, trajectories=trajectories)
+    if p.stage3:
+        metadata.update(motion_parameters())
+    with (folder / "simulation_parameters.txt").open("w") as f:
+        for key, value in metadata.items():
+            print(f"{key} = {value}", file=f)
+    if not light:
+        (folder / "fields").mkdir()
+        if p.stage3:
+            (folder / "positions").mkdir()
+
+    times, profiles, cuts, diagnostics = [], [], [], []
+    frames = np.linspace(0, steps(p.duration, p.sample), 6).round().astype(int)
+    for i, (step, pos, camp, beta, r) in enumerate(chain([initial], states)):
+        t = step * p.dt
+        times.append(t)
+        if tracker is None:
+            profiles.append(profile(camp))
+        else:
+            tracker.add(t, camp)
+        cuts.append(camp[:, camp.shape[1] // 2] * 1e9)
+        diagnostics.append((step, t, camp.mean(), camp.max(), beta.mean(), r.mean(), r.min()))
+        if not light:
+            np.save(folder / "fields" / f"camp_{step}.npy", camp.astype("float32"))
+            if p.stage3:
+                np.savez(folder / "positions" / f"cellules_{step}.npz", xy=pos.astype("float32"),
+                         densite=migration.relative.astype("float16"))
+        if trajectories or (not light and i in frames):
+            with (folder / "simulation_data.csv").open("a", newline="") as f:
+                out = csv.writer(f)
+                if i == 0:
+                    out.writerow(["frame", "time", "cell_id", "x", "y", "b", "r_T"])
+                out.writerows((step, t, j, x, y, beta[j], r[j]) for j, (x, y) in enumerate(pos))
+
+    elapsed = perf_counter() - start
+    profiles = np.asarray(profiles)
+    if tracker is None:
+        result = measure(times, profiles, radii, p.radius)
+        np.savetxt(folder / "profils_nM.csv", np.column_stack((times, profiles)),
+                   delimiter=",", comments="", fmt="%.9g",
+                   header="time," + ",".join(f"r_{x:g}_um" for x in radii))
+    else:
+        result = dict(tracker.summary(), tentatives=len(events),
+                      pic_moyen_nM=max(row[2] for row in diagnostics) * 1e9)
+        with (folder / "initiations.csv").open("w", newline="") as f:
+            out = csv.writer(f)
+            out.writerow(["temps_min", "cell_id", "x_um", "y_um"])
+            if p.stage3:
+                out.writerows(migration.starts)
+            else:
+                out.writerows((round(i * p.dt, 9), j, *initial[1][j]) for i, j in events)
+        if p.stage3:
+            result.update(migration.summary())
+            np.savetxt(folder / "mouvement.csv", migration.rows, delimiter=",", comments="", fmt="%.9g",
+                       header="t_min,vitesse_um_min,n_front,somme_projection_um_min,somme_vitesse_front_um_min,cv_densite")
+        with (folder / "episodes.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=propagation.COLUMNS)
+            writer.writeheader()
+            writer.writerows(tracker.episodes)
+    result["calcul_et_sorties_s"] = elapsed
+    with (folder / "field_diagnostics.csv").open("w", newline="") as f:
+        out = csv.writer(f)
+        out.writerow(["frame", "time", "camp_mean", "camp_max", "b_mean", "r_T_mean", "r_T_min"])
+        out.writerows(diagnostics)
+    if not light:
+        with (folder / "field_times.csv").open("w", newline="") as f:
+            out = csv.writer(f)
+            out.writerow(["iteration", "time"])
+            out.writerows(row[:2] for row in diagnostics)
+    (folder / "bilan.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"Résultats dans {folder}")
+    print(f"{elapsed:.2f} s de calcul et d'enregistrement hors figure et bilan.")
+    if tracker is not None:
+        propagation.plot(folder, times, cuts, diagnostics, tracker, events, light)
+        print(f"Tentatives {len(events)}   réponses étendues {result['reponses_etendues']}   "
+              f"fronts radiaux confirmés {result['fronts']}")
+        if "periode_min" in result:
+            print(f"Intervalle médian entre réponses étendues de {result['periode_min']:.2f} min.")
+        if result["fronts"]:
+            print(f"Vitesse médiane des fronts de {result['vitesse_um_min']:.0f} µm/min.")
+        if p.stage3:
+            print(f"Vitesse cellulaire moyenne de {result['vitesse_cellules_um_min']:.2f} µm/min.")
+            if "projection_front_um_min" in result:
+                print(f"Projection sur le gradient au passage du front de {result['projection_front_um_min']:.2f} µm/min.")
+        return folder
+    plot(folder / "vagues.png", times, profiles, radii, np.asarray(cuts), p.size, result)
+    if not light:
+        plot_front(folder, np.asarray(times), profiles, radii, p.size)
+    if "periode_centre_min" in result:
+        print(f"Période médiane au centre : {result['periode_centre_min']:.2f} min")
+    else:
+        print("Moins de quatre pics au centre. Période non estimée.")
+    if result["fronts"]:
+        print(f"{result['fronts']} fronts radiaux, vitesse apparente médiane {result['vitesse_um_min']:.0f} µm/min")
+    else:
+        print("Pas de propagation radiale confirmée depuis le centre.")
+    print(f"Pics sur la seconde moitié (nM) : centre {result['pic_centre_nM']:.1f}, "
+          f"périphérie {result['pic_bord_nM']:.1f}")
+    return folder
 
 
-def load_initial_state(filename="initial_state.pkl"):
-    """Charge un état initial enregistré et recrée les cellules."""
-    with open(filename, "rb") as f:
-        state_data = pickle.load(f)
-    loaded_cells = []
-    for data in state_data:
-        cell = CellAgent(
-            position=torch.tensor(data['position'], dtype=torch.float, device=device),
-            velocity=torch.tensor(data['velocity'], dtype=torch.float, device=device),
-            velocity_magnitude=data['velocity_magnitude'],
-            space_size=SPACE_SIZE,
-            tau=TAU_POP_1 if data['pop'] == "Population 1" else TAU_POP_2,
-            noise=NOISE_POP_1 if data['pop'] == "Population 1" else NOISE_POP_2,
-            persistence=PERSISTENCE_POP1 if data['pop'] == "Population 1" else PERSISTENCE_POP2,
-            pop_tag=data['pop'],
-        )
-        cell.direction = torch.tensor(data['direction'], dtype=torch.float, device=device)
-        cell.b = data['b']
-        cell.r_T = data['r_T']
-        cell.f0_AC = data.get('f0_AC', 0.0)
-        cell.is_pioneer = data.get('is_pioneer', False)
-        cell.A_pioneer = data.get('A_pioneer', PIONEER_A_INITIAL if cell.is_pioneer else 0.0)
-        cell.pulse_active = data.get('pulse_active', False)
-        cell.pulse_timer = data.get('pulse_timer', 0.0)
-        cell.relay_activated = data.get('relay_activated', False)
-        cell.A_relay = data.get('A_relay', 0.0)
-        loaded_cells.append(cell)
-    print(f"État initial chargé depuis '{filename}'")
-    return loaded_cells
+def geometry(size, cells, confluent):
+    """Calculer l'effectif à partir du côté en µm, ou l'inverse à confluence."""
+    if confluent and cells is not None and size is None:
+        if cells <= 0:
+            raise ValueError("L'effectif doit être positif.")
+        size = CELL_SIZE * isqrt(cells)
+    if size is None:
+        size = Params.size
+    sites = (size // CELL_SIZE)**2
+    if confluent:
+        if cells is not None and cells != sites:
+            raise ValueError(f"Un carré confluent de {size} µm contient {sites} cellules. "
+                             "Indiquer seulement --taille ou un effectif carré parfait.")
+        cells = sites
+    elif cells is None:
+        cells = round(Params.cells * (size / Params.size)**2)
+    return size, cells
 
-
-def save_snapshot(time, iteration, cells, camp_grid, pde_grid,
-                  positions, directions, data_log, path, filename="snapshot.pkl"):
-    """Sauvegarde un snapshot complet de l'état de la simulation."""
-    snapshot_data = {
-        "time": time,
-        "iteration": iteration,
-        "cells": [],
-        "camp_grid": camp_grid,
-        "pde_grid": pde_grid,
-        "positions": positions.cpu().numpy() if torch.is_tensor(positions) else positions,
-        "directions": directions.cpu().numpy() if torch.is_tensor(directions) else directions,
-        "data_log": data_log,
-    }
-    for cell in cells:
-        snapshot_data["cells"].append({
-            "id": cell.id,
-            "position": cell.position.cpu().numpy(),
-            "velocity": cell.velocity.cpu().numpy(),
-            "direction": cell.direction.cpu().numpy(),
-            "velocity_magnitude": cell.velocity_magnitude,
-            "b": cell.b,
-            "r_T": cell.r_T,
-            "pop": cell.pop,
-            "pde_production_level": cell.pde_production_level,
-            "f0_AC": cell.f0_AC,
-            "is_pioneer": cell.is_pioneer,
-            "A_pioneer": cell.A_pioneer,
-            "pulse_active": cell.pulse_active,
-            "pulse_timer": cell.pulse_timer,
-            "relay_activated": cell.relay_activated,
-            "A_relay": cell.A_relay,
-        })
-    path_file = os.path.join(path, filename)
-    with open(path_file, "wb") as f:
-        pickle.dump(snapshot_data, f)
-    print(f"Snapshot sauvegardé dans {path_file}")
-
-
-def load_snapshot(path=SIMULATIONS_DIR, filename="snapshot.pkl"):
-    """Charge un snapshot complet de la simulation."""
-    filepath = os.path.join(path, filename)
-    with open(filepath, "rb") as f:
-        snapshot_data = pickle.load(f)
-
-    time       = snapshot_data["time"]
-    iteration  = snapshot_data["iteration"]
-    camp_grid  = snapshot_data["camp_grid"]   # grilles restaurées — ne pas écraser
-    pde_grid   = snapshot_data["pde_grid"]
-    data_log   = snapshot_data["data_log"]
-    positions  = torch.tensor(snapshot_data["positions"],  device=device, dtype=torch.float)
-    directions = torch.tensor(snapshot_data["directions"], device=device, dtype=torch.float)
-
-    cells = []
-    for cell_data in snapshot_data["cells"]:
-        cell = CellAgent(
-            position=torch.tensor(cell_data["position"], device=device, dtype=torch.float),
-            velocity=torch.tensor(cell_data["velocity"], device=device, dtype=torch.float),
-            velocity_magnitude=cell_data["velocity_magnitude"],
-            space_size=SPACE_SIZE,
-            tau=TAU_POP_1 if cell_data["pop"] == "Population 1" else TAU_POP_2,
-            noise=NOISE_POP_1 if cell_data["pop"] == "Population 1" else NOISE_POP_2,
-            persistence=PERSISTENCE_POP1 if cell_data["pop"] == "Population 1" else PERSISTENCE_POP2,
-            pop_tag=cell_data["pop"],
-        )
-        cell.direction = torch.tensor(cell_data["direction"], device=device, dtype=torch.float)
-        cell.b = cell_data["b"]
-        cell.r_T = cell_data["r_T"]
-        cell.pde_production_level = cell_data["pde_production_level"]
-        cell.f0_AC = cell_data.get("f0_AC", 0.0)
-        cell.is_pioneer = cell_data.get("is_pioneer", False)
-        cell.A_pioneer = cell_data.get("A_pioneer", PIONEER_A_INITIAL if cell.is_pioneer else 0.0)
-        cell.pulse_active = cell_data.get("pulse_active", False)
-        cell.pulse_timer = cell_data.get("pulse_timer", 0.0)
-        cell.relay_activated = cell_data.get("relay_activated", False)
-        cell.A_relay = cell_data.get("A_relay", 0.0)
-        cells.append(cell)
-
-    print(f"Snapshot chargé depuis {filepath}")
-    return time, iteration, cells, camp_grid, pde_grid, positions, directions, data_log
-
-
-# ============================================
-# 6) Boucle principale de simulation
-# ============================================
 
 def main():
-    print(f"Appareil : {device}, threads : {torch.get_num_threads()}")
-    print(f"Cellules demandées : {N_CELLS}")
-    print(f"Diffusion : {N_DIFF_SUBSTEPS} sous-pas de {dt_diff_sub:.2e} min")
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    output_path = SIMULATIONS_DIR / f"simu_{timestamp}"
-    output_path.mkdir(parents=True, exist_ok=False)
-    print(f"Dossier de simulation créé : {output_path}")
-    n_steps = int(TIME_SIMU / DELTA_T)
-    save_snapshot_pending = save_snapshot_flag
-
-    # --------------------------------------------------
-    # Initialisation : snapshot ou état neuf
-    # --------------------------------------------------
-    if use_saved_snap_shot:
-        (time, iteration, cells, camp_grid, pde_grid,
-         positions, directions, data_log) = load_snapshot(
-            path=SIMULATIONS_DIR, filename="snapshot.pkl"
-        )
-        print(f"Reprise à l'itération {iteration}, t={time:.4f} min")
-
-        GRID_SIZE = int(np.ceil(SPACE_SIZE / GRID_RESOLUTION))
-        # Les grilles camp_grid et pde_grid proviennent du snapshot — ne pas les réinitialiser
-        D_camp_eff = D_CAMP / GRID_RESOLUTION**2  # formule correcte : D_phys/Δx² (laplacien en indices grille)
-        D_pde_eff  = D_PDE  / GRID_RESOLUTION**2
-        positions  = torch.stack([c.position  for c in cells])
-        directions = torch.stack([c.direction for c in cells])
-        v0 = torch.tensor([c.velocity_magnitude for c in cells],
-                          device=device).unsqueeze(1)
-
-    else:
-        if use_saved_state:
-            cells = load_initial_state(SIMULATIONS_DIR / "initial_state.pkl")
-        else:
-            CellAgent._id_counter = 0
-            population1 = Population(
-                num_cells=pop1,
-                space_size=SPACE_SIZE,
-                velocity_magnitude=velocity_magnitude_pop1,
-                ecart_type=ECART_TYPE_POP1,
-                persistence=PERSISTENCE_POP1,
-                min_distance=MIN_DISTANCE_INIT,
-                pop_tag="Population 1",
-                tau=TAU_POP_1,
-                noise=NOISE_POP_1,
-                req=R_EQ,
-            )
-            population2 = Population(
-                num_cells=pop2,
-                space_size=SPACE_SIZE,
-                velocity_magnitude=velocity_magnitude_pop2,
-                ecart_type=ECART_TYPE_POP2,
-                persistence=PERSISTENCE_POP2,
-                min_distance=MIN_DISTANCE_INIT,
-                pop_tag="Population 2",
-                tau=TAU_POP_2,
-                noise=NOISE_POP_2,
-                req=R_EQ,
-                existing_cells=population1.cells,
-            )
-            cells = population1.cells + population2.cells
-            if save_new_initial_state:
-                save_initial_state(cells, SIMULATIONS_DIR / "initial_state.pkl")
-
-        # ---- Initialisation biologique : état de famine ----
-        # Toutes les cellules partent du silence (b=0). Les pionnières déclenchent
-        # par A_pioneer, sans production constitutive permanente.
-        rng_bio = np.random.default_rng(seed=0)
-        for cell in cells:
-            cell.b   = 0.0
-            cell.r_T = float(rng_bio.uniform(0.8, 1.0))  # sensibilité variable (hétérogénéité de famine)
-
-        # ---- Cellules pionnières : pacemakers autonomes discrets ----
-        # Elles ne sont plus des sources toniques continues.
-        # Leur variable A_pioneer monte lentement, déclenche un pulse court,
-        # puis redescend : repos -> pulse -> réfractaire -> récupération.
-        N_PIONEER = max(1, int(round(PIONEER_FRACTION * len(cells))))
-        N_PIONEER = min(N_PIONEER, len(cells))
-
-        rng_pio = np.random.default_rng(seed=42)
-        pioneer_indices = rng_pio.choice(len(cells), size=N_PIONEER, replace=False)
-
-        for cell in cells:
-            cell.f0_AC = F0_RELAY_BASE
-            cell.is_pioneer = False
-            cell.A_pioneer = 0.0
-            cell.pulse_active = False
-            cell.pulse_timer = 0.0
-            cell.relay_activated = False
-            cell.A_relay = 0.0
-
-        for idx in pioneer_indices:
-            cells[idx].is_pioneer = True
-            cells[idx].f0_AC = F0_PIONEER_BASE
-            cells[idx].A_pioneer = float(rng_pio.uniform(PIONEER_A_MIN, PIONEER_A_INITIAL))  # ex. [0.02, 0.74]
-
-            cells[idx].pulse_active = False
-            cells[idx].pulse_timer = 0.0
-            cells[idx].b = 0.0
-            cells[idx].r_T = float(rng_pio.uniform(0.8, 1.0))
-            cells[idx].relay_activated = False
-            cells[idx].A_relay = 0.0
-
-        print(f"Nombre de cellules placées = {len(cells)}")
-        print(f"Nombre de cellules pionnières = {N_PIONEER}")
-        print("IDs pionnières :", [cells[i].id for i in pioneer_indices[:20]])
-        print("A pionnières initiales :", [round(cells[i].A_pioneer, 3) for i in pioneer_indices[:20]])
-
-        GRID_SIZE = int(np.ceil(SPACE_SIZE / GRID_RESOLUTION))
-        print("GRID_SIZE =", GRID_SIZE)
-        D_camp_eff = D_CAMP / GRID_RESOLUTION**2  # formule correcte : D_phys/Δx² (laplacien en indices grille)
-        D_pde_eff  = D_PDE  / GRID_RESOLUTION**2
-
-        # Départ du silence absolu : cAMP=0 partout (rho=0, aucune production basale)
-        camp_grid = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        pde_grid  = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-
-        time      = 0.0
-        iteration = 0
-        data_log  = []
-
-        positions  = torch.stack([c.position  for c in cells])
-        directions = torch.stack([c.direction for c in cells])
-        v0 = torch.tensor([c.velocity_magnitude for c in cells],
-                          device=device).unsqueeze(1)
-
-    save_simulation_parameters(output_path, timestamp, cells)
-
-    # --------------------------------------------------
-    # Précomputation du noyau gaussien (constant, calculé une seule fois)
-    # --------------------------------------------------
-    R_kernel     = max(1, int(R_EQ / GRID_RESOLUTION))
-    sigma_kernel = float(R_kernel)   # GRID_RESOLUTION = 1.0 → sigma = R_kernel
-    gauss_kernel = np.zeros((2 * R_kernel + 1, 2 * R_kernel + 1), dtype=np.float64)
-    for di in range(-R_kernel, R_kernel + 1):
-        for dj in range(-R_kernel, R_kernel + 1):
-            gauss_kernel[di + R_kernel, dj + R_kernel] = math.exp(
-                -(di**2 + dj**2) / (2 * sigma_kernel**2)
-            )
-    gauss_kernel /= gauss_kernel.sum()
-
-    # --------------------------------------------------
-    # CSV en écriture incrémentale (évite l'accumulation en RAM)
-    # --------------------------------------------------
-    csv_path = os.path.join(output_path, "simulation_data.csv")
-    csv_header_written = os.path.exists(csv_path)
-    # Seuil de flush : dès qu'on a accumulé PLOT_INTERVAL pas de mouvement
-    # flush_threshold = PLOT_INTERVAL * len(cells)
-    flush_threshold = min(PLOT_INTERVAL * len(cells), 200_000)   # plafonne à ~150 Mo
-
-
-    # --------------------------------------------------
-    # Dump des champs cAMP/PDE en .npy (cadence dédiée)
-    # --------------------------------------------------
-    fields_dir = os.path.join(output_path, "fields")
-    os.makedirs(fields_dir, exist_ok=True)
-    field_times_path = os.path.join(output_path, "field_times.csv")
-    field_times_header_written = os.path.exists(field_times_path)
-
-
-    # Tenseurs constants pour autovel vectorisé (invariants sur toute la simulation)
-    tau_t   = torch.tensor([c.tau   for c in cells], device=device, dtype=torch.float)  # (N,)
-    noise_t = torch.tensor([c.noise for c in cells], device=device, dtype=torch.float)  # (N,)
-
-    # Variables pionnières / pacemaker par cellule
-    f0_arr = np.array([getattr(c, 'f0_AC', 0.0) for c in cells], dtype=np.float64)
-    is_pioneer_arr = np.array([getattr(c, 'is_pioneer', False) for c in cells], dtype=bool)
-    f0_arr[is_pioneer_arr] = F0_PIONEER_BASE
-    A_pioneer_arr = np.array([getattr(c, 'A_pioneer', 0.0) for c in cells], dtype=np.float64)
-    pulse_active_arr = np.array([getattr(c, 'pulse_active', False) for c in cells], dtype=bool)
-    pulse_timer_arr = np.array([getattr(c, 'pulse_timer', 0.0) for c in cells], dtype=np.float64)
-    relay_activated_arr = np.array([getattr(c, 'relay_activated', False) for c in cells], dtype=bool)
-    A_relay_arr = np.array([getattr(c, 'A_relay', 0.0) for c in cells], dtype=np.float64)
-    relay_activated_arr[is_pioneer_arr] = False
-    A_relay_arr[is_pioneer_arr] = 0.0
-
-    # Diagnostics champ/réaction : permet de voir si la production dépasse encore la dégradation.
-    diagnostics_path = os.path.join(output_path, "field_diagnostics.csv")
-    diagnostics_header_written = os.path.exists(diagnostics_path)
-    last_camp_prod_rate_mean = 0.0
-    last_pde_prod_rate_mean = 0.0
-    last_camp_deg_rate_mean = 0.0
-    last_pde_decay_rate_mean = 0.0
-
-    # ======================================================
-    # Boucle principale
-    # ======================================================
-    while iteration < n_steps:
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # (a) Production de cAMP et PDE — vectorisée avec NumPy
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        if iteration % ratio_prod == 0:
-            cAMP_production_grid = np.zeros_like(camp_grid)
-            PDE_production_grid  = np.zeros_like(pde_grid)
-
-            # Positions de toutes les cellules sur la grille (batch numpy)
-            pos_np   = positions.cpu().numpy()
-            x_indices = (pos_np[:, 0] / GRID_RESOLUTION).astype(int)
-            y_indices = (pos_np[:, 1] / GRID_RESOLUTION).astype(int)
-
-            valid = (
-                (x_indices >= 0) & (x_indices < GRID_SIZE) &
-                (y_indices >= 0) & (y_indices < GRID_SIZE)
-            )
-            xi = x_indices[valid]
-            yi = y_indices[valid]
-
-            # Valeurs locales (lecture vectorisée)
-            cAMP_local_arr = camp_grid[xi, yi].astype(np.float64)
-
-            b_arr_prod = np.array([c.b for c in cells], dtype=np.float64)[valid]
-            b_max      = q_s / k_t
-
-            # La PDE intervient dans la dégradation et le réarmement.
-            # La sécrétion est répartie sur la surface des mailles.
-            cAMP_brut_arr = (rho * alpha0 + K_relay * (b_arr_prod / b_max)) * delta_t_prod / (GRID_RESOLUTION ** 2)
-
-            # Production de PDE vectorisée — même raisonnement : taux × delta_t_prod
-            # Bug corrigé : sans ce facteur dt, la PDE s'accumule ~200× trop vite
-            # En 2D, la production de PDE est elle aussi déposée sur une surface de grille.
-            denom_pde = PDE_threshold ** hill_n_PDE + cAMP_local_arr ** hill_n_PDE
-            PDE_brut_arr = np.where(
-                denom_pde > 0,
-                PDE_rate * cAMP_local_arr ** hill_n_PDE / denom_pde,
-                0.0
-            ) * delta_t_prod / (GRID_RESOLUTION ** 2)
-
-            # Distribution gaussienne via np.add.at (scatter vectorisé)
-            for di in range(-R_kernel, R_kernel + 1):
-                for dj in range(-R_kernel, R_kernel + 1):
-                    w = gauss_kernel[di + R_kernel, dj + R_kernel]
-                    if w == 0.0:
-                        continue
-                    nx = np.clip(xi + di, 0, GRID_SIZE - 1)
-                    ny = np.clip(yi + dj, 0, GRID_SIZE - 1)
-                    np.add.at(cAMP_production_grid, (nx, ny), cAMP_brut_arr * w)
-                    np.add.at(PDE_production_grid,  (nx, ny), PDE_brut_arr  * w)
-
-            last_camp_prod_rate_mean = float(cAMP_production_grid.mean() / delta_t_prod)
-            last_pde_prod_rate_mean = float(PDE_production_grid.mean() / delta_t_prod)
-
-            camp_grid = (camp_grid + cAMP_production_grid).astype(np.float32)
-            pde_grid  = (pde_grid  + PDE_production_grid).astype(np.float32)
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # (b) Diffusion + dégradation
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Sous-cyclage : N_DIFF_SUBSTEPS petits pas internes (CFL 2D) par pas externe.
-        # Le travail par cellule (étapes a, c, d) reste cadencé à DELTA_T ; seule la
-        # diffusion de grille (bon marché) se répète, ce qui rend D_CAMP élevé abordable.
-        for _ in range(N_DIFF_SUBSTEPS):
-            camp_grid = diffuse_np(camp_grid, D_camp_eff, dt_diff_sub)
-            pde_grid  = diffuse_np(pde_grid,  D_pde_eff,  dt_diff_sub)
-
-        cAMP_degradation_rate_grid = J * camp_grid + k_PDE * pde_grid * camp_grid
-        PDE_decay_rate_grid = PDE_decay * pde_grid
-        last_camp_deg_rate_mean = float(cAMP_degradation_rate_grid.mean())
-        last_pde_decay_rate_mean = float(PDE_decay_rate_grid.mean())
-
-        camp_grid -= cAMP_degradation_rate_grid * DELTA_T
-        # La PDE est une enzyme catalytique : elle N'EST PAS consommée en dégradant le cAMP.
-        # Seul la dégradation basale (PDE_decay) la diminue.
-        pde_grid  -= PDE_decay_rate_grid * DELTA_T
-
-        camp_grid = np.clip(camp_grid, 0, None)
-        pde_grid  = np.clip(pde_grid,  0, None)
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # (c) Mise à jour état interne MG — vectorisée NumPy (P1)
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        pos_np_mg = positions.cpu().numpy()
-        xi_mg = np.clip((pos_np_mg[:, 0] / GRID_RESOLUTION).astype(int), 0, GRID_SIZE - 1)
-        yi_mg = np.clip((pos_np_mg[:, 1] / GRID_RESOLUTION).astype(int), 0, GRID_SIZE - 1)
-        cAMP_mg = camp_grid[xi_mg, yi_mg].astype(np.float64)     # (N,)
-        PDE_mg  = pde_grid[xi_mg, yi_mg].astype(np.float64)      # (N,)
-
-        r_T_mg = np.array([c.r_T for c in cells], dtype=np.float64)  # (N,)
-        b_mg   = np.array([c.b   for c in cells], dtype=np.float64)  # (N,)
-
-        # --- Modèles de pulse : pionnières autonomes et relais activés ---
-        # Les tableaux sont créés une fois avant la boucle.
-        # Important : les pionnières sont identifiées par is_pioneer, pas par f0_AC,
-        # car elles n'ont plus de source tonique continue.
-
-        cAMP_pos  = np.maximum(cAMP_mg, 0.0)
-        # Désensibilisation coopérative N_HILL=4 (validé 0D) : switch plus brutal → réfractaire plus net
-        f1_eff = F1_base * cAMP_pos**N_HILL / (K_h**N_HILL + cAMP_pos**N_HILL + 1e-60)
-        # F = r_T × [pulse + f0 + (1-f0) × Hill(cAMP)]
-        # Les relais deviennent des oscillateurs excités après un premier seuil cAMP.
-        hill_frac = cAMP_pos ** N_HILL / (K_h ** N_HILL + cAMP_pos ** N_HILL + 1e-60)
-
-        low_signal = (cAMP_pos <= RELAY_REARM_CAMP) & (PDE_mg <= RELAY_REARM_PDE)
-
-        pioneer_trigger = (
-            is_pioneer_arr
-            & (~pulse_active_arr)
-            & low_signal
-            & (A_pioneer_arr >= PIONEER_A_TRIGGER)
-            & (r_T_mg > 0.8)
-            & (hill_frac < 0.2)
-        )
-        pulse_active_arr[pioneer_trigger] = True
-        pulse_timer_arr[pioneer_trigger] = PIONEER_PULSE_DURATION
-        A_pioneer_arr[pioneer_trigger] = PIONEER_A_RESET
-
-        relay_cells = ~is_pioneer_arr
-        first_relay_trigger = (
-            relay_cells
-            & (~relay_activated_arr)
-            & (~pulse_active_arr)
-            & (cAMP_pos >= RELAY_CAMP_TRIGGER)
-        )
-        relay_activated_arr[first_relay_trigger] = True
-        pulse_active_arr[first_relay_trigger] = True
-        pulse_timer_arr[first_relay_trigger] = RELAY_PULSE_DURATION
-        A_relay_arr[first_relay_trigger] = RELAY_A_RESET
-
-        relay_ready = relay_cells & relay_activated_arr & (~pulse_active_arr) & low_signal
-        relay_retrigger = (
-            relay_ready
-            & (A_relay_arr >= RELAY_A_TRIGGER)
-            & (r_T_mg >= RELAY_RT_RETRIGGER)
-        )
-        pulse_active_arr[relay_retrigger] = True
-        pulse_timer_arr[relay_retrigger] = RELAY_PULSE_DURATION
-        A_relay_arr[relay_retrigger] = RELAY_A_RESET
-        relay_recovering = relay_ready & (~relay_retrigger)
-
-        pulse_drive = np.zeros_like(cAMP_pos)
-        pulse_drive[pulse_active_arr & is_pioneer_arr] = PIONEER_PULSE_STRENGTH
-        pulse_drive[pulse_active_arr & relay_cells & relay_activated_arr] = RELAY_PULSE_STRENGTH
-
-        pulse_timer_arr[pulse_active_arr] -= DELTA_T
-        ended_pulses = pulse_active_arr & (pulse_timer_arr <= 0.0)
-        pulse_active_arr[ended_pulses] = False
-        pulse_timer_arr[ended_pulses] = 0.0
-
-        relay_activation = f0_arr + (1.0 - f0_arr) * hill_frac
-        relay_activation = np.minimum(relay_activation, 1.0)
-        F_val = r_T_mg * relay_activation
-        # Pendant un pulse, l'oscillateur interne drive b directement,
-        # indépendamment de r_T. La PDE et le cAMP élevés bloquent ensuite le réarmement.
-        F_val = np.maximum(F_val, pulse_drive)
-
-        dr_T = -f1_eff * r_T_mg + F2_base * (1.0 - r_T_mg)
-        db   = q_s * F_val - k_t * b_mg
-
-        recovery_drive = r_T_mg * (1.0 - hill_frac)
-        dA_pioneer = np.zeros_like(A_pioneer_arr)
-        recovering_pioneers = is_pioneer_arr & (~pulse_active_arr) & low_signal
-        dA_pioneer[recovering_pioneers] = (
-            PIONEER_A_RECOVERY
-            * recovery_drive[recovering_pioneers]
-            * (PIONEER_A_MAX - A_pioneer_arr[recovering_pioneers])
-        )
-        dA_relay = np.zeros_like(A_relay_arr)
-        dA_relay[relay_recovering] = (
-            RELAY_A_RECOVERY
-            * recovery_drive[relay_recovering]
-            * (RELAY_A_MAX - A_relay_arr[relay_recovering])
-        )
-
-        r_T_mg = np.clip(r_T_mg + dr_T * DELTA_T, 0.0, 1.0)
-        b_mg   = np.maximum(b_mg + db * DELTA_T, 0.0)
-        A_pioneer_arr = np.clip(A_pioneer_arr + dA_pioneer * DELTA_T, PIONEER_A_MIN, PIONEER_A_MAX)
-        A_pioneer_arr[~is_pioneer_arr] = 0.0
-        A_relay_arr = np.clip(A_relay_arr + dA_relay * DELTA_T, RELAY_A_MIN, RELAY_A_MAX)
-        A_relay_arr[~relay_activated_arr] = 0.0
-        A_relay_arr[is_pioneer_arr] = 0.0
-
-        # Update attributes for optional snapshots/debugging
-        for i, cell in enumerate(cells):
-            cell.f0_AC = float(f0_arr[i])
-            cell.r_T = r_T_mg[i]
-            cell.b   = b_mg[i]
-            cell.A_pioneer = A_pioneer_arr[i]
-            cell.pulse_active = bool(pulse_active_arr[i])
-            cell.pulse_timer = float(pulse_timer_arr[i])
-            cell.relay_activated = bool(relay_activated_arr[i])
-            cell.A_relay = float(A_relay_arr[i])
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # (d) Mouvement (forces + chimiotaxie)
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        if iteration % ratio_mouvement == 0:
-
-            force_np = compute_forces_celllist(
-                positions.cpu().numpy(), SPACE_SIZE,
-                Req=R_EQ, R0=R_0, Frep=F_REP, Fadh=F_ADH, coeff_rep=COEFF_REP
-            )
-            force_field = torch.tensor(force_np, device=device, dtype=torch.float)
-
-            fluctuations = (torch.rand_like(v0) - 0.5) * FLUCTUATION_FACTOR
-            displacement = MU * force_field * delta_t_mvt + (v0 + fluctuations) * directions * delta_t_mvt
-
-            positions = torch.remainder(positions + displacement, SPACE_SIZE)
-
-            # Gradient cAMP — calculé une seule fois par pas de mouvement
-            grad_x_np, grad_y_np = np.gradient(camp_grid.T, GRID_RESOLUTION)
-
-            # --- Autovel + chimiotaxie vectorisés (P1) ---
-            pos_np_mv  = positions.cpu().numpy()
-            x_idx_arr  = np.clip((pos_np_mv[:, 0] / GRID_RESOLUTION).astype(int), 0, GRID_SIZE - 1)
-            y_idx_arr  = np.clip((pos_np_mv[:, 1] / GRID_RESOLUTION).astype(int), 0, GRID_SIZE - 1)
-
-            local_cAMP_mv = camp_grid[x_idx_arr, y_idx_arr].astype(np.float64)  # (N,)
-            grad_x_cell   = grad_x_np[x_idx_arr, y_idx_arr]                     # (N,)
-            grad_y_cell   = grad_y_np[x_idx_arr, y_idx_arr]                     # (N,)
-
-            # Direction chimiotactique (gradient normalisé)
-            norm_g    = np.sqrt(grad_x_cell**2 + grad_y_cell**2)
-            has_grad  = norm_g > 0
-            chem_dir_np = np.zeros((len(cells), 2))
-            chem_dir_np[has_grad, 0] = grad_x_cell[has_grad] / norm_g[has_grad]
-            chem_dir_np[has_grad, 1] = grad_y_cell[has_grad] / norm_g[has_grad]
-            chem_dir_t = torch.tensor(chem_dir_np, device=device, dtype=torch.float)  # (N,2)
-
-            # Sensibilité M2 (N,1)
-            S_t = torch.tensor(
-                CHI_CHEMO / (1.0 + ALPHA_CHEMO * local_cAMP_mv) ** 2,
-                device=device, dtype=torch.float
-            ).unsqueeze(1)
-
-            # Dérivée temporelle du cAMP — (B4) utilise delta_t_mvt, pas DELTA_T
-            last_cAMP_arr  = np.array([c.last_cAMP for c in cells])
-            cAMP_deriv_arr = (local_cAMP_mv - last_cAMP_arr) / delta_t_mvt      # (N,)
-            cAMP_deriv_t   = torch.tensor(
-                cAMP_deriv_arr, device=device, dtype=torch.float
-            ).unsqueeze(1)  # (N,1)
-
-            # Batch autovel : θ + correction persistance + bruit
-            dX_norm  = torch.nn.functional.normalize(displacement, dim=1) * 0.9999999
-            theta    = torch.atan2(dX_norm[:, 1], dX_norm[:, 0])
-            cross    = torch.clamp(
-                directions[:, 0] * dX_norm[:, 1] - directions[:, 1] * dX_norm[:, 0],
-                -0.9999999, 0.9999999
-            )
-            dtheta   = torch.arcsin(cross) * delta_t_mvt / tau_t
-            rnd      = (2.0 * math.pi * (torch.rand(len(cells), device=device) - 0.5)) \
-                       * noise_t * math.sqrt(delta_t_mvt)
-            th_new   = theta + dtheta + rnd
-            auto_dirs = torch.stack([torch.cos(th_new), torch.sin(th_new)], dim=1)  # (N,2)
-
-            # Chimiotaxie (active seulement au-dessus du seuil)
-            above_thresh = torch.tensor(
-                local_cAMP_mv > MIN_CAMP_SENSITIVITY, device=device, dtype=torch.float
-            ).unsqueeze(1)
-            deriv_pos  = torch.tensor(cAMP_deriv_arr > 0, device=device, dtype=torch.float).unsqueeze(1)
-            deriv_term = BETA_CHEMO_DERIV * cAMP_deriv_t * (chem_dir_t * deriv_pos)  # (N,2)
-            chemo_term = LAMBDA_CHEMO * S_t * chem_dir_t + deriv_term                # (N,2)
-            combined   = auto_dirs + above_thresh * chemo_term                        # (N,2)
-
-            norm_comb  = torch.norm(combined, dim=1, keepdim=True)
-            directions = torch.where(
-                norm_comb > 0,
-                torch.nn.functional.normalize(combined, dim=1),
-                auto_dirs
-            )  # (N,2)
-
-            # Write-back (toujours) + logging sous-echantillonne
-            # Le write-back doit etre fait a chaque pas (dynamique).
-            # Le log au CSV peut etre saute pour reduire le volume sur disque.
-            log_this_step = ((iteration // ratio_mouvement) % LOG_EVERY_MVT == 0)
-            for i, cell in enumerate(cells):
-                cell.position  = positions[i]
-                cell.direction = directions[i]
-                cell.last_cAMP = local_cAMP_mv[i]
-                if log_this_step:
-                    data_log.append({
-                        'frame':   iteration,
-                        'time':    time,
-                        'cell_id': cell.id,
-                        'pop_tag': cell.pop,
-                        'x':       cell.position[0].item(),
-                        'y':       cell.position[1].item(),
-                        'dir_x':   cell.direction[0].item(),
-                        'dir_y':   cell.direction[1].item(),
-                        'b':       cell.b,
-                        'r_T':     cell.r_T,
-                        'is_pioneer': cell.is_pioneer,
-                        'A_pioneer': cell.A_pioneer,
-                        'pulse_active': cell.pulse_active,
-                        'relay_activated': cell.relay_activated,
-                        'A_relay': cell.A_relay,
-                    })
-
-            # Flush périodique du CSV pour éviter l'accumulation en RAM
-            if len(data_log) >= flush_threshold:
-                df_partial = pd.DataFrame(data_log)
-                df_partial.to_csv(csv_path, mode='a',
-                                  header=not csv_header_written, index=False)
-                csv_header_written = True
-                data_log = []
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Dump des champs (cadence dédiée, indépendante des PNG)
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        if iteration % FIELD_DUMP_INTERVAL == 0:
-            np.save(os.path.join(fields_dir, f"camp_{iteration}.npy"), camp_grid)
-            np.save(os.path.join(fields_dir, f"pde_{iteration}.npy"),  pde_grid)
-            pd.DataFrame([{"iteration": iteration, "time": time}]).to_csv(
-                field_times_path, mode='a',
-                header=not field_times_header_written, index=False
-            )
-            field_times_header_written = True
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Diagnostics réaction/diffusion
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        if iteration % PLOT_INTERVAL == 0:
-            pos_np_diag = positions.cpu().numpy()
-            xi_diag = np.clip((pos_np_diag[:, 0] / GRID_RESOLUTION).astype(int), 0, GRID_SIZE - 1)
-            yi_diag = np.clip((pos_np_diag[:, 1] / GRID_RESOLUTION).astype(int), 0, GRID_SIZE - 1)
-            camp_at_cells = camp_grid[xi_diag, yi_diag].astype(np.float64)
-            pde_at_cells = pde_grid[xi_diag, yi_diag].astype(np.float64)
-            b_diag = np.array([c.b for c in cells], dtype=np.float64)
-            r_T_diag = np.array([c.r_T for c in cells], dtype=np.float64)
-            relay_activated_diag = np.array([c.relay_activated for c in cells], dtype=bool)
-            A_relay_diag = np.array([c.A_relay for c in cells], dtype=np.float64)
-            b_frac_diag = b_diag / (q_s / k_t)
-            inhibition_diag = np.where(
-                pde_at_cells > 0,
-                1.0 / (1.0 + (pde_at_cells / PDE_inhibition_threshold) ** 2),
-                1.0
-            )
-            prod_deg_ratio = last_camp_prod_rate_mean / (last_camp_deg_rate_mean + 1e-300)
-
-            diagnostics_row = {
-                "frame": iteration,
-                "time": time,
-                "camp_mean": float(camp_grid.mean()),
-                "camp_max": float(camp_grid.max()),
-                "camp_cells_mean": float(camp_at_cells.mean()),
-                "camp_cells_max": float(camp_at_cells.max()),
-                "pde_mean": float(pde_grid.mean()),
-                "pde_max": float(pde_grid.max()),
-                "pde_cells_mean": float(pde_at_cells.mean()),
-                "pde_cells_max": float(pde_at_cells.max()),
-                "camp_prod_rate_mean": last_camp_prod_rate_mean,
-                "camp_deg_rate_mean": last_camp_deg_rate_mean,
-                "camp_prod_deg_ratio": float(prod_deg_ratio),
-                "pde_prod_rate_mean": last_pde_prod_rate_mean,
-                "pde_decay_rate_mean": last_pde_decay_rate_mean,
-                "b_frac_mean": float(b_frac_diag.mean()),
-                "b_frac_max": float(b_frac_diag.max()),
-                "r_T_mean": float(r_T_diag.mean()),
-                "r_T_min": float(r_T_diag.min()),
-                "pde_inhibition_mean": float(inhibition_diag.mean()),
-                "frac_cells_camp_gt_K_h": float(np.mean(camp_at_cells > K_h)),
-                "frac_grid_camp_gt_K_h": float(np.mean(camp_grid > K_h)),
-                "frac_grid_camp_gt_PDE_threshold": float(np.mean(camp_grid > PDE_threshold)),
-                "n_active_pioneer_pulses": int(np.sum(pulse_active_arr & is_pioneer_arr)),
-                "n_active_relay_pulses": int(np.sum(pulse_active_arr & (~is_pioneer_arr))),
-                "n_relay_activated": int(np.sum(relay_activated_diag)),
-                "A_relay_mean": float(A_relay_diag[relay_activated_diag].mean()) if np.any(relay_activated_diag) else 0.0,
-                "A_relay_max": float(A_relay_diag[relay_activated_diag].max()) if np.any(relay_activated_diag) else 0.0,
-                "A_pioneer_mean": float(A_pioneer_arr[is_pioneer_arr].mean()) if np.any(is_pioneer_arr) else 0.0,
-                "A_pioneer_max": float(A_pioneer_arr[is_pioneer_arr].max()) if np.any(is_pioneer_arr) else 0.0,
-                "n_pioneer_cells": int(np.sum(is_pioneer_arr)),
-            }
-            pd.DataFrame([diagnostics_row]).to_csv(
-                diagnostics_path,
-                mode='a',
-                header=not diagnostics_header_written,
-                index=False
-            )
-            diagnostics_header_written = True
-            print(
-                "DIAG "
-                f"t={time:.2f} min | "
-                f"cAMP_mean={diagnostics_row['camp_mean'] * 1e9:.2f} nM | "
-                f"cAMP_max={diagnostics_row['camp_max'] * 1e9:.2f} nM | "
-                f"PDE_mean={diagnostics_row['pde_mean']:.2e} | "
-                f"prod/deg={prod_deg_ratio:.3g} | "
-                f"b/bmax={diagnostics_row['b_frac_mean']:.3g} | "
-                f"r_T={diagnostics_row['r_T_mean']:.3g} | "
-                f"pulses_pio={diagnostics_row['n_active_pioneer_pulses']} | "
-                f"pulses_relay={diagnostics_row['n_active_relay_pulses']} | "
-                f"Nrelay_on={diagnostics_row['n_relay_activated']} | "
-                f"Npioneer={diagnostics_row['n_pioneer_cells']} | "
-                f"Apio_max={diagnostics_row['A_pioneer_max']:.2f} | "
-                f"Arelay_max={diagnostics_row['A_relay_max']:.2f}"
-            )
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Visualisation périodique
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        if iteration % PLOT_INTERVAL == 0:
-            plot_cells_and_fields(
-                cells, camp_grid, pde_grid,
-                iteration=iteration, time_now=time,
-                space_size=SPACE_SIZE, path_saving=output_path
-            )
-
-        iteration += 1
-        time += DELTA_T
-
-        if int(time) == 10 and save_snapshot_pending:
-            save_snapshot(time, iteration, cells, camp_grid, pde_grid,
-                          positions, directions, data_log,
-                          path=SIMULATIONS_DIR, filename="snapshot.pkl")
-            save_snapshot_pending = False
-
-    # Fin de la boucle — flush des données restantes
-    if data_log:
-        df_partial = pd.DataFrame(data_log)
-        df_partial.to_csv(csv_path, mode='a',
-                          header=not csv_header_written, index=False)
-
-    print("Simulation terminée. Résultats sauvegardés.")
+    from analyse.exporter import export, options
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--resume", action="store_true", help="Afficher les réglages et les départs sans lancer la simulation")
+    parser.add_argument("--duree", type=float, default=Params.duration, help="Durée en minutes")
+    parser.add_argument("--taille", type=int, help="Côté du domaine carré en µm (défaut 1000)")
+    parser.add_argument("--cellules", type=int, help="Effectif, par défaut 46 %% des sites")
+    parser.add_argument("--confluent", action="store_true", help="Une cellule par site de 10 × 10 µm à t=0")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--etape2", action="store_true", help="Tapis confluent immobile, départs spontanés dispersés")
+    stage.add_argument("--etape3", action="store_true", help="Tapis initialement confluent, migration et relais couplés")
+    chem = parser.add_mutually_exclusive_group()
+    chem.add_argument("--sans-chimiotaxie", dest="chem_speed", action="store_const", const=0.,
+                      help="Conserver la marche et les contacts à l'étape 3")
+    chem.add_argument("--vitesse-chimio", dest="chem_speed", type=float, help="Dérive maximale en µm/min (étape 3)")
+    parser.add_argument("--vitesse-libre", type=float, help="Vitesse de marche en µm/min avant contacts (étape 3)")
+    parser.add_argument("--compenser-densite", action="store_true", help="Témoin de l'étape 3 à flux total conservé")
+    starts = parser.add_mutually_exclusive_group()
+    starts.add_argument("--taux", type=float, help="Tentatives spontanées par mm² et par minute (étapes 2 et 3, défaut 1)")
+    starts.add_argument("--depart", type=int, choices=range(4), help="Étapes 2 et 3, essai unique de 0 à 3 cellules voisines")
+    parser.add_argument("--seed", type=int, default=Params.seed)
+    parser.add_argument("--ke", type=float, help="Dégradation extracellulaire (min⁻¹)")
+    parser.add_argument("--k1", type=float, help="Cinétique des récepteurs (min⁻¹)")
+    parser.add_argument("--sigma", type=float, help="Activité de synthèse (min⁻¹)")
+    parser.add_argument("--sigma-centre", type=float, help="Activité des cellules du disque initial (min⁻¹)")
+    parser.add_argument("--rayon", type=float, help="Rayon du disque en µm (16 %% du côté, 0 pour le désactiver)")
+    parser.add_argument("--occupation", type=float, help="Fraction de sites occupés dans le disque initial")
+    parser.add_argument("--sans-relais", action="store_true", help="Étapes 2 et 3, couper la synthèse induite par le cAMP. Sinon, sécrétion du foyer seul")
+    parser.add_argument("--mobile", action="store_true", help="Activer motilité et chimiotaxie")
+    parser.add_argument("--leger", action="store_true", help="Sans grilles ni positions individuelles")
+    parser.add_argument("--trajectoires", action="store_true", help="Toutes les cellules à chaque échantillon")
+    parser.add_argument("--sortie", type=Path, default=SIMULATIONS_DIR)
+    options(parser)
+    args = parser.parse_args()
+    try:
+        if args.leger and (args.images or args.video):
+            parser.error("Retirer --leger pour exporter les images à partir des grilles.")
+        sheet = args.etape2 or args.etape3
+        if args.etape2 and args.mobile:
+            parser.error("Utiliser --etape3 pour le tapis mobile.")
+        if sheet and (args.sigma_centre is not None or args.rayon):
+            parser.error("Les étapes 2 et 3 sont sans foyer central imposé.")
+        if not sheet and (args.taux is not None or args.depart is not None):
+            parser.error("--taux et --depart nécessitent --etape2 ou --etape3.")
+        if not args.etape3 and (args.chem_speed is not None or args.vitesse_libre is not None or args.compenser_densite):
+            parser.error("Les réglages de la marche et de la chimiotaxie nécessitent --etape3.")
+        size, cells = geometry(args.taille, args.cellules, args.confluent or sheet)
+        full = cells == (size // CELL_SIZE)**2
+        if full and args.occupation not in (None, 1):
+            parser.error("Sur un tapis confluent, tous les sites du centre sont occupés.")
+        occupancy = Params.occupancy if args.occupation is None else args.occupation
+        base = TAPIS_MOBILE if args.etape3 else TAPIS if args.etape2 else Params()
+        radius = base.radius * size / Params.size if args.rayon is None else args.rayon
+        overrides = dict(k_e=args.ke, k1=args.k1, sigma=args.sigma, rate=args.taux,
+                         chem_speed=args.chem_speed, walk_speed=args.vitesse_libre)
+        p = replace(base, size=size, cells=cells, duration=args.duree, seed=args.seed,
+                    compensate_density=args.compenser_densite,
+                    sigma_center=args.sigma_centre, radius=radius, starters=args.depart,
+                    occupancy=1 if full else occupancy, mobile=args.mobile or args.etape3, relay=not args.sans_relais,
+                    **{k: v for k, v in overrides.items() if v is not None})
+        print(f"Domaine de {p.size} × {p.size} µm, {p.cells} cellules, "
+              f"occupation initiale {p.cells / (p.size // CELL_SIZE)**2:.2%}.")
+        resume(p)
+        if args.resume:
+            return
+        folder = run(p, args.sortie, args.leger, args.trajectoires)
+        if args.images or args.video:
+            export(folder, args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
