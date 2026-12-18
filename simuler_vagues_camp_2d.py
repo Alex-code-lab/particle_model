@@ -1,51 +1,36 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-Simulation des déplacements des cellules Dictyostelium :
-- Champ de forces (adhésion / répulsion)
-- Dynamique Martiel–Goldbeter du cAMP/PDE sur une grille 2D
-- Mise à jour de l'état interne de chaque cellule (b, r_T)
+"""Vagues de cAMP chez Dictyostelium en début de famine, en 2D.
+
+Les cellules pionnières émettent des impulsions autonomes. Les cellules
+relais répondent au cAMP diffusé et se déplacent sur le domaine périodique.
+Les temps sont en minutes, les distances en µm et le cAMP en mol/L.
 """
 
 import math
 import os
+import pickle
+from datetime import datetime
+from pathlib import Path
+
 import numpy as np
 from scipy.spatial import cKDTree
 import torch
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import pandas as pd
-from datetime import datetime
-import pickle
 
 
 # ============================================
 # Configuration de l'appareil (GPU si dispo)
 # ============================================
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print("Device for torch operations:", device)
-print("Nombre de threads utilisés : ", torch.get_num_threads())
 
 # ============================================
 # 1) Paramètres GLOBAUX
 # ============================================
-timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-
-# Chemin portable (pas de nom d'utilisateur codé en dur)
-GENERAL_PATH = os.path.join(os.path.expanduser("~"), "Desktop", "simulations") + "/"
-if os.path.exists(GENERAL_PATH):
-    print(f"Le dossier {GENERAL_PATH} existe déjà.")
-else:
-    os.makedirs(GENERAL_PATH)
-
-PATH = os.path.join(GENERAL_PATH, f"simu_{timestamp}") + "/"
-if os.path.exists(PATH):
-    print(f"ATTENTION : Le dossier {PATH} existe déjà. Son contenu sera écrasé.")
-else:
-    os.makedirs(PATH)
-
-print(f"Dossier de simulation créé : {PATH}")
+SIMULATIONS_DIR = Path(__file__).resolve().parent.parent / "simulations"
 
 # ------------------
 # Etat initial
@@ -80,24 +65,18 @@ R_EQ = 8.0             # distance d'équilibre (µm) — diamètre réel Dictyos
 R_0 = 12.0            # distance maximale d'interaction (µm) — 1.5 × R_EQ
 COEFF_REP = 0.5       # coefficient pour la répulsion
 FLUCTUATION_FACTOR = 0
-# Packing check : N_CELLS × π × (R_EQ/2)² / SPACE_SIZE² ≈ 8000 × π × 16 / 1e6 ≈ 40 % (réaliste)
 
 # ------------------
 # Paramètres "biochimiques" (cAMP / PDE)
 # ------------------
 GRID_RESOLUTION = 2.0        # taille d'une case en microns (2 µm → grille 500×500 pour 1000 µm)
-D_CAMP = 5000.0                  # Diffusion du cAMP (µm²/min). Litt. réelle ~1e4-3e4 (D≈26000).
-                                 # Monté de 400 → 5000 (×12.5) : vitesse d'onde ~25→~85 µm/min,
-                                 # portée √(D/J) ~45→~130 µm (couple enfin les amas voisins).
-                                 # Peut monter davantage une fois le domaine agrandi (λ ∝ √D).
+D_CAMP = 5000.0              # Diffusion du cAMP (µm²/min)
 D_PDE = 50.0                 # Diffusion de la PDE (µm²/min)
 rho = 0.0                    # Pas de production basale : toute sécrétion passe par le relais (b > 0)
 alpha0 = 5.5e-5              # (inutilisé si rho=0 — conservé pour référence)
 J = 0.20                     # perte globale minimale, comme dans le test 1D fonctionnel
-PDE_inhibition_threshold = 5.0e-5  # 8e-5 seuil PDE repris du test 1D fonctionnel
-k_PDE = 2e4                      # dégradation cAMP par PDE. Baissé 8e4→2e4 (point 2) :
-                                 # évite que la PDE des amas denses n'écrase la portée
-                                 # gagnée par D_CAMP plus élevé. L_eff=√(D/(J+k_PDE·PDE))≈130 µm.
+PDE_inhibition_threshold = 5.0e-5  # référence pour le réarmement des cellules
+k_PDE = 2e4                  # dégradation du cAMP par la PDE
 
 # ------------------
 # Martiel–Goldbeter (paramètres cellulaires)
@@ -113,27 +92,21 @@ k_t = 0.9       # dégradation intracellulaire (min^-1)
 # ------------------
 # Paramètres pour la production extracellulaire de cAMP
 # ------------------
-hill_n = 2          # exposant de Hill pour le feedback cAMP (réduit pour une transition plus douce)
-hill_K_h = 3e-8     # constante demi-saturation (M) — CORRIGÉ : 30 nM (était 3.3 µM, hors plage)
-cAMP_max = 1e-6
-# Gain du relais : amplitude maximale de production induite (M/min par cellule par µm²)
-# Remplace l'implicite "1.0 M/min" qui était hors échelle.
-# Cible : pic de vague ≈ 300 nM → K_relay = cAMP_pic × J / densité_cellulaire
-K_relay = 8e-5 #8.0e-5   # gain relais : fenêtre [6.4e-5, 1.2e-4] pour propagation sans faux état stationnaire
+K_relay = 8e-5        # gain de sécrétion du cAMP extracellulaire
 CAMP_EMISSION_B_FRAC_THRESHOLD = 0.05  # affichage : cellule considérée émettrice si b/bmax >= 5 %
 
 # ------------------
 # Paramètres pour la production de PDE
 # ------------------
 hill_n_PDE = 2
-PDE_rate = 3.84e-3     # corrigé : PDE_eq ≈ PDE_inhibition_threshold/10 → L_diffusion ≈ 30 µm
-PDE_threshold = 3e-8  # = K_h : PDE co-activée au seuil récepteur, favorise l'oscillation
-PDE_decay = 0.12       # valeur de la configuration oscillante précédente
+PDE_rate = 3.84e-3
+PDE_threshold = 3e-8
+PDE_decay = 0.12
 
 # Cellules pionnières / pacemaker de famine
 # ------------------
-PIONEER_FRACTION = 0.002 #0.001 #0.02       # fraction de cellules pionnières autonomes pour les tests courts
-PIONEER_A_INITIAL = 0.74       # proche du seuil pour déclencher des pulses rapidement sans attendre 40 min
+PIONEER_FRACTION = 0.002       # fraction des cellules placées
+PIONEER_A_INITIAL = 0.74       # borne supérieure du tirage initial de A
 PIONEER_A_MIN = 0.02
 PIONEER_A_MAX = 1.0
 PIONEER_A_TRIGGER = 0.75       # seuil de déclenchement autonome
@@ -170,10 +143,7 @@ MIN_CAMP_SENSITIVITY = 1e-9 # 1e-8
 # ------------------
 # Paramètres population
 # ------------------
-PACKING_FRACTION = 0.8
-estimated_cell_area = math.pi * (R_EQ)**2
-N_CELLS = 8000
-print(f"Nombre de cellules = {N_CELLS}")
+N_CELLS = 8000  # effectif demandé, limité par la distance minimale de placement
 
 # ------------------
 # Condition CFL et pas de temps
@@ -182,7 +152,6 @@ print(f"Nombre de cellules = {N_CELLS}")
 # par cellule (PAS par la diffusion). La diffusion est sous-cyclée (voir ci-dessous).
 DELTA_T = delta_t_diff
 dt_base = DELTA_T
-n_steps = int(TIME_SIMU / dt_base)
 
 # Sous-cyclage de la diffusion pour respecter la CFL 2D explicite :
 # stabilité du stencil 5 points => D_eff * dt <= 0.25 ; on prend 0.2 (marge 20 %).
@@ -191,14 +160,10 @@ n_steps = int(TIME_SIMU / dt_base)
 dt_diff_max = 0.2 * (GRID_RESOLUTION ** 2) / max(D_CAMP, D_PDE)
 N_DIFF_SUBSTEPS = max(1, int(math.ceil(DELTA_T / dt_diff_max)))
 dt_diff_sub = DELTA_T / N_DIFF_SUBSTEPS
-print(f"Diffusion sous-cyclée : {N_DIFF_SUBSTEPS} pas internes/pas externe, dt_sub={dt_diff_sub:.2e} min")
 
 # Conversion explicite en int pour éviter toute ambiguïté
 ratio_prod      = int(round(delta_t_prod / dt_base))
 ratio_mouvement = int(round(delta_t_mvt  / dt_base))
-print("Pas de temps diffusion : ", DELTA_T)
-print("Ratio prod  : ", ratio_prod)
-print("Ratio mvt   : ", ratio_mouvement)
 
 if not math.isclose(delta_t_prod / dt_base, ratio_prod, rel_tol=1e-6):
     print("Attention: delta_t_prod / dt_base n'est pas un entier exact.")
@@ -206,8 +171,6 @@ if not math.isclose(delta_t_prod / dt_base, ratio_prod, rel_tol=1e-6):
 # ------------------
 # Paramètres cinétiques (mouvement)
 # ------------------
- # Test biochimie/diffusion seul : cellules immobiles.
-# Une fois les ondes validées, remettre les vitesses pour tester la motilité.
 velocity_magnitude_pop1 = 0.7 # 0.25
 ECART_TYPE_POP1 = 0.5
 NOISE_POP_1 = 1.0
@@ -230,44 +193,10 @@ pop2 = N_CELLS - pop1
 # 2) Fonctions utilitaires
 # ============================================
 
-def adhesion_force(R, Req, R0, Fadh):
-    """Force d'adhésion linéaire entre deux cellules."""
-    return -((Fadh / (R0 - Req)) * R - Fadh * Req / (R0 - Req))
-
-
-def force_field_inbox(coordinates_diff, Req, R0, Frep, Fadh, coeff_rep):
-    """
-    Calcule le champ de force 2D (N,2) agissant sur chaque particule,
-    à partir de la matrice (N,N,2) des vecteurs de différence de positions.
-    """
-    Rlim = 1e-6
-    R = torch.norm(coordinates_diff, dim=2)
-    R = torch.clamp(R, min=Rlim)
-
-    mask_adh = (R < R0) & (R > Req)
-    mask_rep = (R <= Req)
-
-    force_adh = torch.zeros_like(R)
-    force_adh[mask_adh] = adhesion_force(R[mask_adh], Req, R0, Fadh)
-
-    force_rep = torch.zeros_like(R)
-    force_rep[mask_rep] = -Frep * coeff_rep * (1.0 / Req - 1.0 / R[mask_rep])
-
-    force = force_adh + force_rep
-    directions = torch.nn.functional.normalize(coordinates_diff, dim=2)
-    force_field = torch.sum(force.unsqueeze(2) * directions, dim=1)
-    return force_field
-
-
 def compute_forces_celllist(pos_np, L, Req, R0, Frep, Fadh, coeff_rep):
     """
-    Champ de force (N,2) via cell-list périodique (cKDTree), coût O(N) en densité
-    bornée au lieu du O(N²) de la matrice pleine. Résultat identique à
-    force_field_inbox : mêmes lois adhésion/répulsion, même convention de signe,
-    image minimale sur tore de côté L.
-
-    Les forces n'agissent que dans R0 (=R_0), donc on ne considère que les paires
-    à distance < R0 renvoyées par l'arbre.
+    Calcule les forces de répulsion et d'adhésion entre voisins à distance
+    inférieure à R0, avec des conditions aux limites périodiques.
     """
     N = pos_np.shape[0]
     forces = np.zeros((N, 2), dtype=np.float64)
@@ -288,40 +217,16 @@ def compute_forces_celllist(pos_np, L, Req, R0, Frep, Fadh, coeff_rep):
     fmag = np.zeros_like(R)
     adh = (R < R0) & (R > Req)
     rep = (R <= Req)
-    # adhesion_force(R) = -(Fadh/(R0-Req))·(R-Req)  (négatif dans la plage adhésive)
+    # Force d’adhésion = -(Fadh/(R0-Req))·(R-Req)  (négatif dans la plage adhésive)
     fmag[adh] = -((Fadh / (R0 - Req)) * R[adh] - Fadh * Req / (R0 - Req))
     fmag[rep] = -Frep * coeff_rep * (1.0 / Req - 1.0 / R[rep])
 
     unit_ji = dij / R[:, None]              # dirige de j vers i
     f_on_i = fmag[:, None] * unit_ji        # force sur i (== force[i,j]·directions[i,j])
-    # 3e loi de Newton : la force sur j est l'opposée. Reproduit exactement la
-    # double somme de la matrice pleine (qui comptait [i,j] et [j,i]).
+    # Les forces des deux cellules sont opposées.
     np.add.at(forces, i, f_on_i)
     np.add.at(forces, j, -f_on_i)
     return forces
-
-
-def autovel(dX, current_dir, tau, noise, dt):
-    """
-    Met à jour la direction de la cellule d'après le déplacement dX,
-    avec bruit et alignement directionnel.
-
-    Args:
-        dX          : déplacement (shape 1×2)
-        current_dir : direction actuelle (shape 1×2)
-        tau         : temps de persistance
-        noise       : intensité du bruit directionnel
-        dt          : pas de temps
-    """
-    dX_norm = torch.nn.functional.normalize(dX, dim=1) * 0.9999999
-    theta = torch.atan2(dX_norm[:, 1], dX_norm[:, 0])
-    dtheta = torch.arcsin(
-        current_dir[:, 0] * dX_norm[:, 1] - current_dir[:, 1] * dX_norm[:, 0]
-    ) * dt / tau
-    rnd = (2.0 * math.pi * (torch.rand(1, device=device) - 0.5)) * noise * math.sqrt(dt)
-    theta_update = theta + dtheta + rnd
-    new_dir = torch.stack((torch.cos(theta_update), torch.sin(theta_update)), dim=1)
-    return new_dir
 
 
 # -------------------------------------
@@ -338,47 +243,6 @@ def diffuse_np(grid, D, dt):
         - 4.0 * grid
     )
     return grid + D * laplacian * dt
-
-
-def update_cell_MG(cell, local_cAMP, q_s, k_t, f1_base, f2_base, k_h, n_hill, dt):
-    """
-    Mise à jour de l'état Martiel–Goldbeter pour une cellule :
-    - b   : AMPc intracellulaire
-    - r_T : fraction de récepteurs actifs
-
-    Tous les paramètres biochimiques sont passés explicitement (pas de globals).
-    """
-    f1_effective = f1_base * local_cAMP / (k_h + local_cAMP) if local_cAMP > 0 else 0.0
-    dr_T = -f1_effective * cell.r_T + f2_base * (1 - cell.r_T)
-
-    F = cell.r_T / (1 + (k_h / local_cAMP) ** n_hill) if local_cAMP > 0 else 0.0
-
-    db = q_s * F - k_t * cell.b
-    cell.r_T += dr_T * dt
-    cell.b   += db   * dt
-
-
-def compute_PDE_production(local_cAMP, hill_n_PDE=2, PDE_threshold=1e-4, PDE_rate=10000.0):
-    """Calcule la production de PDE selon une fonction de Hill."""
-    return PDE_rate * (
-        local_cAMP ** hill_n_PDE /
-        (PDE_threshold ** hill_n_PDE + local_cAMP ** hill_n_PDE)
-    )
-
-
-def compute_cAMP_production(local_cAMP, local_PDE,
-                             rho, alpha0, hill_n, hill_K_h, PDE_inhibition_threshold):
-    """
-    Calcule la production de cAMP avec feedback Hill et inhibition par la PDE.
-    Tous les paramètres sont passés explicitement (pas de globals).
-    """
-    denom = (hill_K_h ** hill_n) + (local_cAMP ** hill_n)
-    feedback = local_cAMP ** hill_n / denom if denom > 0 else 0.0
-    inhibition = (
-        1.0 / (1.0 + (local_PDE / PDE_inhibition_threshold) ** 2)
-        if local_PDE > 0 else 1.0
-    )
-    return rho * alpha0 + feedback * inhibition
 
 
 # ============================================
@@ -608,15 +472,16 @@ def plot_cells_and_fields(cells, camp_grid, pde_grid, iteration, time_now,
 # 5) Sauvegarde et chargement d'état
 # ============================================
 
-def save_simulation_parameters(filename="simulation_parameters.txt"):
-    """Enregistre tous les paramètres de simulation dans un fichier texte."""
+def save_simulation_parameters(output_path, timestamp, cells):
+    """Enregistre les paramètres et les effectifs effectivement placés."""
+    filename = output_path / "simulation_parameters.txt"
     with open(filename, "w") as f:
         f.write("# ============================================\n")
         f.write("# PARAMÈTRES DE SIMULATION\n")
         f.write("# ============================================\n\n")
         f.write(f"timestamp = {timestamp}\n")
-        f.write(f"GENERAL_PATH = '{GENERAL_PATH}'\n")
-        f.write(f"PATH = '{PATH}'\n")
+        f.write(f"GENERAL_PATH = '{output_path.parent}/'\n")
+        f.write(f"PATH = '{output_path}/'\n")
         f.write(f"use_saved_state = {use_saved_state}\n")
         f.write(f"save_new_initial_state = {save_new_initial_state}\n")
         f.write(f"save_snapshot_flag = {save_snapshot_flag}\n")
@@ -625,6 +490,9 @@ def save_simulation_parameters(filename="simulation_parameters.txt"):
         f.write(f"SPACE_SIZE = {SPACE_SIZE}\n")
         f.write(f"TIME_SIMU = {TIME_SIMU}\n")
         f.write(f"PLOT_INTERVAL = {PLOT_INTERVAL}\n")
+        f.write(f"FIELD_DUMP_INTERVAL = {FIELD_DUMP_INTERVAL}\n")
+        f.write(f"LOG_EVERY_MVT = {LOG_EVERY_MVT}\n")
+        f.write(f"N_DIFF_SUBSTEPS = {N_DIFF_SUBSTEPS}\n")
         f.write(f"delta_t_diff = {delta_t_diff}\n")
         f.write(f"delta_t_prod = {delta_t_prod}\n")
         f.write(f"delta_t_mvt = {delta_t_mvt}\n")
@@ -657,9 +525,6 @@ def save_simulation_parameters(filename="simulation_parameters.txt"):
         f.write(f"K_h = {K_h}\n")
         f.write(f"q_s = {q_s}\n")
         f.write(f"k_t = {k_t}\n")
-        f.write(f"hill_n = {hill_n}\n")
-        f.write(f"hill_K_h = {hill_K_h}\n")
-        f.write(f"cAMP_max = {cAMP_max}\n")
         f.write(f"K_relay = {K_relay}\n")
         f.write(f"CAMP_EMISSION_B_FRAC_THRESHOLD = {CAMP_EMISSION_B_FRAC_THRESHOLD}\n\n")
         f.write(f"PIONEER_FRACTION = {PIONEER_FRACTION}\n")
@@ -686,8 +551,9 @@ def save_simulation_parameters(filename="simulation_parameters.txt"):
         f.write(f"RELAY_PULSE_DURATION = {RELAY_PULSE_DURATION}\n")
         f.write(f"RELAY_PULSE_STRENGTH = {RELAY_PULSE_STRENGTH}\n\n")
 
-        f.write(f"PACKING_FRACTION = {PACKING_FRACTION}\n")
         f.write(f"N_CELLS = {N_CELLS}\n")
+        f.write(f"N_CELLS_PLACED = {len(cells)}\n")
+        f.write(f"N_PIONEERS_PLACED = {sum(c.is_pioneer for c in cells)}\n")
         f.write(f"MIN_DISTANCE_INIT = {MIN_DISTANCE_INIT}\n\n")
 
         f.write(f"velocity_magnitude_pop1 = {velocity_magnitude_pop1}\n")
@@ -705,6 +571,7 @@ def save_simulation_parameters(filename="simulation_parameters.txt"):
         f.write(f"ALPHA_CHEMO = {ALPHA_CHEMO}\n")
         f.write(f"LAMBDA_CHEMO = {LAMBDA_CHEMO}\n")
         f.write(f"BETA_CHEMO_DERIV = {BETA_CHEMO_DERIV}\n")
+        f.write(f"MIN_CAMP_SENSITIVITY = {MIN_CAMP_SENSITIVITY}\n")
         f.write(f"pop1 = {pop1}\n")
         f.write(f"pop2 = {pop2}\n\n")
         f.write("# Fin des paramètres de simulation.\n")
@@ -808,7 +675,7 @@ def save_snapshot(time, iteration, cells, camp_grid, pde_grid,
     print(f"Snapshot sauvegardé dans {path_file}")
 
 
-def load_snapshot(path=GENERAL_PATH, filename="snapshot.pkl"):
+def load_snapshot(path=SIMULATIONS_DIR, filename="snapshot.pkl"):
     """Charge un snapshot complet de la simulation."""
     filepath = os.path.join(path, filename)
     with open(filepath, "rb") as f:
@@ -856,9 +723,15 @@ def load_snapshot(path=GENERAL_PATH, filename="snapshot.pkl"):
 # ============================================
 
 def main():
-    global save_snapshot_flag, n_steps
-
-    save_simulation_parameters(PATH + "simulation_parameters.txt")
+    print(f"Appareil : {device}, threads : {torch.get_num_threads()}")
+    print(f"Cellules demandées : {N_CELLS}")
+    print(f"Diffusion : {N_DIFF_SUBSTEPS} sous-pas de {dt_diff_sub:.2e} min")
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    output_path = SIMULATIONS_DIR / f"simu_{timestamp}"
+    output_path.mkdir(parents=True, exist_ok=False)
+    print(f"Dossier de simulation créé : {output_path}")
+    n_steps = int(TIME_SIMU / DELTA_T)
+    save_snapshot_pending = save_snapshot_flag
 
     # --------------------------------------------------
     # Initialisation : snapshot ou état neuf
@@ -866,7 +739,7 @@ def main():
     if use_saved_snap_shot:
         (time, iteration, cells, camp_grid, pde_grid,
          positions, directions, data_log) = load_snapshot(
-            path=GENERAL_PATH, filename="snapshot.pkl"
+            path=SIMULATIONS_DIR, filename="snapshot.pkl"
         )
         print(f"Reprise à l'itération {iteration}, t={time:.4f} min")
 
@@ -874,10 +747,6 @@ def main():
         # Les grilles camp_grid et pde_grid proviennent du snapshot — ne pas les réinitialiser
         D_camp_eff = D_CAMP / GRID_RESOLUTION**2  # formule correcte : D_phys/Δx² (laplacien en indices grille)
         D_pde_eff  = D_PDE  / GRID_RESOLUTION**2
-        output_path = PATH
-        if not os.path.exists(output_path):
-            os.makedirs(output_path)
-        n_steps = int(TIME_SIMU / DELTA_T)
         positions  = torch.stack([c.position  for c in cells])
         directions = torch.stack([c.direction for c in cells])
         v0 = torch.tensor([c.velocity_magnitude for c in cells],
@@ -885,7 +754,7 @@ def main():
 
     else:
         if use_saved_state:
-            cells = load_initial_state(GENERAL_PATH + "initial_state.pkl")
+            cells = load_initial_state(SIMULATIONS_DIR / "initial_state.pkl")
         else:
             CellAgent._id_counter = 0
             population1 = Population(
@@ -915,13 +784,11 @@ def main():
             )
             cells = population1.cells + population2.cells
             if save_new_initial_state:
-                save_initial_state(cells, GENERAL_PATH + "initial_state.pkl")
+                save_initial_state(cells, SIMULATIONS_DIR / "initial_state.pkl")
 
         # ---- Initialisation biologique : état de famine ----
         # Toutes les cellules partent du silence (b=0). Les pionnières déclenchent
         # par A_pioneer, sans production constitutive permanente.
-        # Avec K_relay=1e-4, C* = 1.2 nM. b_frac=0.005 créerait ~187 nM de fond >> C* → déclencherait
-        # toutes les cellules immédiatement. On part donc de b=0 pour toutes les non-pionnières.
         rng_bio = np.random.default_rng(seed=0)
         for cell in cells:
             cell.b   = 0.0
@@ -949,9 +816,6 @@ def main():
         for idx in pioneer_indices:
             cells[idx].is_pioneer = True
             cells[idx].f0_AC = F0_PIONEER_BASE
-            # Initialisation de la configuration oscillante précédente :
-            # les pionnières ne sont pas toutes collées au seuil, ce qui évite un unique gros pic initial.
-            # cells[idx].A_pioneer = float(rng_pio.uniform(PIONEER_A_INITIAL - 0.06, PIONEER_A_INITIAL + 0.03))
             cells[idx].A_pioneer = float(rng_pio.uniform(PIONEER_A_MIN, PIONEER_A_INITIAL))  # ex. [0.02, 0.74]
 
             cells[idx].pulse_active = False
@@ -975,22 +839,16 @@ def main():
         camp_grid = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         pde_grid  = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
 
-        # Pas de seed séparé : les pacemakers démarrent eux-mêmes à t=0 et t=phase_i
-        # (évite le pré-armement des cellules par un seed indépendant)
-
-        output_path = PATH
-        if not os.path.exists(output_path):
-            os.makedirs(output_path)
-
         time      = 0.0
         iteration = 0
-        n_steps   = int(TIME_SIMU / DELTA_T)
         data_log  = []
 
         positions  = torch.stack([c.position  for c in cells])
         directions = torch.stack([c.direction for c in cells])
         v0 = torch.tensor([c.velocity_magnitude for c in cells],
                           device=device).unsqueeze(1)
+
+    save_simulation_parameters(output_path, timestamp, cells)
 
     # --------------------------------------------------
     # Précomputation du noyau gaussien (constant, calculé une seule fois)
@@ -1027,36 +885,6 @@ def main():
     # Tenseurs constants pour autovel vectorisé (invariants sur toute la simulation)
     tau_t   = torch.tensor([c.tau   for c in cells], device=device, dtype=torch.float)  # (N,)
     noise_t = torch.tensor([c.noise for c in cells], device=device, dtype=torch.float)  # (N,)
-
-    # --------------------------------------------------
-    # Pacemakers multiples : injection périodique de cAMP
-    # Plusieurs sources → fronts d'onde en anneau qui s'annihilent
-    # --------------------------------------------------
-    T_PACEMAKER    = 15.0   # min — période cible des vagues (conservé pour référence)
-    use_pacemaker  = False  # remplacé par les cellules pionnières avec f0_AC > 0
-    pacemaker_steps = int(round(T_PACEMAKER / DELTA_T))
-    sigma_pm = 25.0         # σ = 25 cases = 50 µm (rayon effectif ~100 µm)
-    cAMP_pm  = 50e-9        # amplitude minimale (50 nM ≈ 1.7× K_h) : kick discret, pas d'explosion
-
-    # Positions (en cases de grille) et phases initiales (en minutes)
-    # Centre + 3 spots répartis pour couvrir le domaine central
-    cx = GRID_SIZE // 2
-    q  = GRID_SIZE // 4
-    pacer_defs = [
-        (cx,       cx,       0.0),   # centre
-        (cx - q,   cx - q,   5.0),   # quart bas-gauche
-        (cx + q,   cx - q,  10.0),   # quart bas-droit
-        (cx,       cx + q,   3.0),   # quart haut-centre
-    ]
-
-    gx_pm, gy_pm = np.meshgrid(np.arange(GRID_SIZE), np.arange(GRID_SIZE), indexing='ij')
-    pacemaker_list = []
-    for (px, py, phase_min) in pacer_defs:
-        r2 = (gx_pm - px) ** 2 + (gy_pm - py) ** 2
-        grid  = (cAMP_pm * np.exp(-r2 / (2 * sigma_pm ** 2))).astype(np.float32)
-        phase_steps = int(round(phase_min / DELTA_T))
-        pacemaker_list.append((grid, phase_steps))
-    del gx_pm, gy_pm
 
     # Variables pionnières / pacemaker par cellule
     f0_arr = np.array([getattr(c, 'f0_AC', 0.0) for c in cells], dtype=np.float64)
@@ -1104,22 +932,12 @@ def main():
 
             # Valeurs locales (lecture vectorisée)
             cAMP_local_arr = camp_grid[xi, yi].astype(np.float64)
-            PDE_local_arr  = pde_grid[xi,  yi].astype(np.float64)
 
-            # (B3) Production extracellulaire couplée à b (cAMP intracellulaire) — modèle MG correct.
-            # Dans MG : sécrétion = k_t × b. On normalise par b_max = q_s/k_t (état stationnaire, F=1)
-            # pour que b/b_max ∈ [0,1] et que K_relay garde le même sens qu'avant.
-            # r_T est toujours mis à jour (step c) et influence b via F = r_T × Hill(cAMP).
             b_arr_prod = np.array([c.b for c in cells], dtype=np.float64)[valid]
             b_max      = q_s / k_t
 
-            # Point 2 : la sécrétion N'EST PLUS multipliée par l'inhibition PDE.
-            # La PDE est extracellulaire : son action est déjà portée par le terme de
-            # dégradation k_PDE·PDE·cAMP (étape b). Multiplier AUSSI la sécrétion par
-            # l'inhibition pénalisait doublement les régions denses (là où la PDE
-            # s'accumule) — biologiquement à l'envers : c'est l'amat dense qui doit
-            # devenir la source dominante, pas s'auto-éteindre.
-            # En 2D, la production est déposée sur une surface de grille (échelle surfacique).
+            # La PDE intervient dans la dégradation et le réarmement.
+            # La sécrétion est répartie sur la surface des mailles.
             cAMP_brut_arr = (rho * alpha0 + K_relay * (b_arr_prod / b_max)) * delta_t_prod / (GRID_RESOLUTION ** 2)
 
             # Production de PDE vectorisée — même raisonnement : taux × delta_t_prod
@@ -1171,13 +989,6 @@ def main():
 
         camp_grid = np.clip(camp_grid, 0, None)
         pde_grid  = np.clip(pde_grid,  0, None)
-
-        # Pacemakers : injection périodique depuis t=0 (cellules pionnières — oscillateurs naturels)
-        if use_pacemaker:
-            for pm_grid, pm_phase in pacemaker_list:
-                shifted = iteration - pm_phase
-                if shifted >= 0 and shifted % pacemaker_steps == 0:
-                    camp_grid = np.clip(camp_grid + pm_grid, 0, None).astype(np.float32)
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # (c) Mise à jour état interne MG — vectorisée NumPy (P1)
@@ -1298,9 +1109,6 @@ def main():
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         if iteration % ratio_mouvement == 0:
 
-            # Point 4 : forces via cell-list O(N) (cKDTree périodique) au lieu de la
-            # matrice pleine N×N (512 Mo à N=8000). Résultat identique, débloque les
-            # grands domaines nécessaires aux longueurs d'onde réalistes.
             force_np = compute_forces_celllist(
                 positions.cpu().numpy(), SPACE_SIZE,
                 Req=R_EQ, R0=R_0, Frep=F_REP, Fadh=F_ADH, coeff_rep=COEFF_REP
@@ -1308,7 +1116,6 @@ def main():
             force_field = torch.tensor(force_np, device=device, dtype=torch.float)
 
             fluctuations = (torch.rand_like(v0) - 0.5) * FLUCTUATION_FACTOR
-            # displacement = MU * force_field * DELTA_T + (v0 + fluctuations) * directions * DELTA_T
             displacement = MU * force_field * delta_t_mvt + (v0 + fluctuations) * directions * delta_t_mvt
 
             positions = torch.remainder(positions + displacement, SPACE_SIZE)
@@ -1353,10 +1160,7 @@ def main():
                 directions[:, 0] * dX_norm[:, 1] - directions[:, 1] * dX_norm[:, 0],
                 -0.9999999, 0.9999999
             )
-            # dtheta   = torch.arcsin(cross) * DELTA_T / tau_t
             dtheta   = torch.arcsin(cross) * delta_t_mvt / tau_t
-            # rnd      = (2.0 * math.pi * (torch.rand(len(cells), device=device) - 0.5)) \
-            #            * noise_t * math.sqrt(DELTA_T)
             rnd      = (2.0 * math.pi * (torch.rand(len(cells), device=device) - 0.5)) \
                        * noise_t * math.sqrt(delta_t_mvt)
             th_new   = theta + dtheta + rnd
@@ -1516,11 +1320,11 @@ def main():
         iteration += 1
         time += DELTA_T
 
-        if int(time) == 10 and save_snapshot_flag:
+        if int(time) == 10 and save_snapshot_pending:
             save_snapshot(time, iteration, cells, camp_grid, pde_grid,
                           positions, directions, data_log,
-                          path=GENERAL_PATH, filename="snapshot.pkl")
-            save_snapshot_flag = False
+                          path=SIMULATIONS_DIR, filename="snapshot.pkl")
+            save_snapshot_pending = False
 
     # Fin de la boucle — flush des données restantes
     if data_log:
